@@ -65,16 +65,47 @@ pub fn discover_local_skills(config: &SkillsDiscoveryConfig) -> Vec<DiscoveredSk
 
     for root in candidates {
         let canonical_or_norm = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        if !root.is_dir() || !visited_dirs.insert(canonical_or_norm) {
+        if !visited_dirs.insert(canonical_or_norm) {
             continue;
         }
 
+        let Some(root_skills) = scan_skill_root_with_timeout(root, std::time::Duration::from_millis(1500)) else {
+            continue;
+        };
+
+        for parsed in root_skills {
+            if seen_names.insert(parsed.name.clone()) {
+                ordered_skills.push(parsed);
+            }
+        }
+    }
+
+    ordered_skills
+}
+
+/// Scans a single skills root directory on a worker thread with a bounded timeout so that
+/// macOS TCC-protected symlinks (e.g. `~/Documents`) or stalled network mounts cannot
+/// deadlock server startup under `launchd`.
+fn scan_skill_root_with_timeout(
+    root: PathBuf,
+    timeout: std::time::Duration,
+) -> Option<Vec<DiscoveredSkill>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut found = Vec::new();
+        if !root.is_dir() {
+            let _ = tx.send(found);
+            return;
+        }
         let mut entries: Vec<String> = match fs::read_dir(&root) {
             Ok(rd) => rd
                 .filter_map(|e| e.ok())
                 .filter_map(|e| e.file_name().into_string().ok())
                 .collect(),
-            Err(_) => continue,
+            Err(_) => {
+                let _ = tx.send(found);
+                return;
+            }
         };
         entries.sort();
 
@@ -95,19 +126,17 @@ pub fn discover_local_skills(config: &SkillsDiscoveryConfig) -> Vec<DiscoveredSk
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(&entry);
-                let parsed = parse_skill_markdown(
+                found.push(parse_skill_markdown(
                     &raw,
                     fallback_name,
                     &skill_file.to_string_lossy(),
-                );
-                if seen_names.insert(parsed.name.clone()) {
-                    ordered_skills.push(parsed);
-                }
+                ));
             }
         }
-    }
+        let _ = tx.send(found);
+    });
 
-    ordered_skills
+    rx.recv_timeout(timeout).ok()
 }
 
 /// Formats discovered skills into an MCP server `instructions` section,
