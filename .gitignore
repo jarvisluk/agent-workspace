@@ -1,0 +1,12 @@
+target/
+Cargo.lock
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+auth.json
+config.jsonc
+.DS_Store
+.env
+.env.*
+*.log

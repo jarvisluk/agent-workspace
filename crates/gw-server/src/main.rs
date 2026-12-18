@@ -1,0 +1,254 @@
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use axum::middleware;
+use gw_core::{
+    bearer_auth_middleware, database_path, load_config, oauth_router, OAuthProvider, ServerConfig,
+};
+use gw_tools::mcp::{healthz_router, mcp_router, run_stdio_loop, McpHandler, McpServerConfig};
+use gw_tools::skills::SkillsDiscoveryConfig;
+use tokio::io::{BufReader, stdin, stdout};
+use tokio::net::TcpListener;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+use url::Url;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let subcommand = args.next().unwrap_or_else(|| "serve".to_string());
+
+    match subcommand.as_str() {
+        "serve" => run_serve().await,
+        "stdio" => run_stdio().await,
+        "doctor" => run_doctor(),
+        "-V" | "--version" | "version" => {
+            println!("gemini-workspace-rs {VERSION}");
+            Ok(())
+        }
+        "-h" | "--help" | "help" => {
+            print_usage();
+            Ok(())
+        }
+        other => {
+            eprintln!("Unknown subcommand: {other}\n");
+            print_usage();
+            std::process::exit(2);
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "\
+gemini-workspace-rs {VERSION}
+High-performance Rust MCP + OAuth 2.1 server (drop-in replacement for gemini-workspace)
+
+USAGE:
+    gemini-workspace-rs <COMMAND>
+
+COMMANDS:
+    serve     Start the HTTP MCP + OAuth 2.1 server (default)
+    stdio     Run the MCP JSON-RPC 2.0 server over stdin/stdout
+    doctor    Inspect config, SQLite OAuth state, discovered skills, and MCP tools
+    version   Print version information
+    help      Print this help message"
+    );
+}
+
+fn init_tracing(level: &str) {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(format!("gw_server={level},gw_core={level},gw_tools={level},info")));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+fn build_mcp_config(cfg: &ServerConfig) -> McpServerConfig {
+    let auto_approve_tools: HashSet<String> = cfg.auto_approve_tools.iter().cloned().collect();
+    let machine_name = cfg
+        .machine_name
+        .clone()
+        .unwrap_or_else(|| "local".to_string());
+
+    McpServerConfig {
+        name: "gemini-workspace".to_string(),
+        version: VERSION.to_string(),
+        machine_name,
+        state_root: cfg.state_dir.clone(),
+        default_workspace: cfg.agy.workspace.clone(),
+        hold_ms: cfg.agy.hold_ms,
+        skills: SkillsDiscoveryConfig {
+            enabled: cfg.skills.enabled,
+            paths: cfg.skills.paths.clone(),
+            home_override: None,
+        },
+        auto_approve_tools,
+    }
+}
+
+fn build_resource_urls(cfg: &ServerConfig) -> Result<(Url, Url, String)> {
+    let public_base_url = Url::parse(&cfg.public_base_url)
+        .with_context(|| format!("invalid publicBaseUrl: {}", cfg.public_base_url))?;
+    let trimmed = cfg.public_base_url.trim_end_matches('/');
+    let resource_server_url = Url::parse(&format!("{trimmed}/mcp"))
+        .with_context(|| format!("failed to derive MCP resource URL from {trimmed}"))?;
+    let resource_name = match cfg.machine_name.as_deref() {
+        Some(name) if !name.trim().is_empty() => format!("Gemini Workspace - {}", name.trim()),
+        _ => "Gemini Workspace".to_string(),
+    };
+    Ok((public_base_url, resource_server_url, resource_name))
+}
+
+async fn run_serve() -> Result<()> {
+    let cfg = load_config().context("failed to load gemini-workspace configuration")?;
+    init_tracing(&cfg.logging.level);
+
+    let (public_base_url, resource_server_url, resource_name) = build_resource_urls(&cfg)?;
+
+    let oauth_provider = Arc::new(
+        OAuthProvider::open(
+            cfg.oauth.clone(),
+            public_base_url.clone(),
+            resource_server_url.clone(),
+            resource_name.clone(),
+            &cfg.state_dir,
+        )
+        .with_context(|| {
+            format!(
+                "failed to open OAuth SQLite store at {}",
+                database_path(&cfg.state_dir).display()
+            )
+        })?,
+    );
+
+    let counts = oauth_provider.store().counts()?;
+    let mcp_handler = Arc::new(McpHandler::new(build_mcp_config(&cfg)));
+
+    let protected_mcp = mcp_router(mcp_handler.clone()).route_layer(
+        middleware::from_fn_with_state(oauth_provider.clone(), bearer_auth_middleware),
+    );
+
+    let app = oauth_router(oauth_provider.clone())
+        .merge(healthz_router(mcp_handler.clone()))
+        .merge(protected_mcp);
+
+    let bind_addr = format!("{}:{}", cfg.host, cfg.listen_port);
+    let addr: SocketAddr = bind_addr
+        .parse()
+        .with_context(|| format!("invalid bind address: {bind_addr}"))?;
+
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind TCP listener on {addr}"))?;
+
+    info!(
+        version = VERSION,
+        bind = %addr,
+        public_base_url = %public_base_url,
+        resource_url = %resource_server_url,
+        resource_name = %resource_name,
+        db_path = %database_path(&cfg.state_dir).display(),
+        oauth_clients = counts.clients,
+        oauth_access_tokens = counts.access_tokens,
+        oauth_refresh_tokens = counts.refresh_tokens,
+        mcp_tools = mcp_handler.tools().len(),
+        local_skills = mcp_handler.discovered_skills().len(),
+        "gemini-workspace-rs listening"
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("HTTP server exited with error")?;
+
+    info!("gemini-workspace-rs shut down cleanly");
+    Ok(())
+}
+
+async fn run_stdio() -> Result<()> {
+    let mcp_cfg = match load_config() {
+        Ok(cfg) => build_mcp_config(&cfg),
+        Err(err) => {
+            warn!("falling back to default MCP config for stdio mode: {err}");
+            let default_workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));
+            McpServerConfig {
+                version: VERSION.to_string(),
+                default_workspace,
+                ..McpServerConfig::default()
+            }
+        }
+    };
+    let handler = Arc::new(McpHandler::new(mcp_cfg));
+    run_stdio_loop(handler, BufReader::new(stdin()), stdout()).await
+}
+
+fn run_doctor() -> Result<()> {
+    let cfg = load_config().context("failed to load gemini-workspace configuration")?;
+    let (public_base_url, resource_server_url, resource_name) = build_resource_urls(&cfg)?;
+    let db_file = database_path(&cfg.state_dir);
+
+    let provider = OAuthProvider::open(
+        cfg.oauth.clone(),
+        public_base_url.clone(),
+        resource_server_url.clone(),
+        resource_name.clone(),
+        &cfg.state_dir,
+    )
+    .with_context(|| format!("failed to open OAuth SQLite DB at {}", db_file.display()))?;
+
+    let counts = provider.store().counts()?;
+    let handler = McpHandler::new(build_mcp_config(&cfg));
+
+    println!("gemini-workspace-rs doctor (v{VERSION})");
+    println!("  Config dir:          {}", cfg.config_dir.display());
+    println!("  State dir:           {}", cfg.state_dir.display());
+    println!("  SQLite DB:           {}", db_file.display());
+    println!("  Listen address:      {}:{}", cfg.host, cfg.listen_port);
+    println!("  Public base URL:     {public_base_url}");
+    println!("  MCP resource URL:    {resource_server_url}");
+    println!("  Resource name:       {resource_name}");
+    println!("  OAuth clients:       {}", counts.clients);
+    println!("  OAuth access tokens: {}", counts.access_tokens);
+    println!("  OAuth refresh tokens: {}", counts.refresh_tokens);
+    println!("  MCP tools ({}):", handler.tools().len());
+    let tool_names: Vec<&str> = handler.tools().iter().map(|t| t.name.as_str()).collect();
+    println!("    {}", tool_names.join(", "));
+    println!("  Local skills ({}):", handler.discovered_skills().len());
+    for skill in handler.discovered_skills() {
+        println!("    - {} ({})", skill.name, skill.path);
+    }
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("shutdown signal received");
+}

@@ -1,0 +1,20 @@
+[package]
+name = "gw-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-performance Rust MCP + OAuth 2.1 server binary for gemini-workspace-rs"
+
+[[bin]]
+name = "gemini-workspace-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum.workspace = true
+gw-core = { path = "../gw-core" }
+gw-tools = { path = "../gw-tools" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url.workspace = true
