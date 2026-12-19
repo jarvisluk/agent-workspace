@@ -783,3 +783,44 @@ async fn test_cache_invalidation_on_mutations() {
     .unwrap();
     assert!(r3.text.contains("pub fn applied_first() -> usize { 777 }"));
 }
+
+#[tokio::test]
+async fn run_checks_timeout_returns_promptly_and_cleans_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let res = execute_run_checks(&json!({
+        "cwd": tmp.path().to_string_lossy(),
+        "commands": [
+            { "name": "slow", "command": "sleep 30", "timeoutSec": 1 }
+        ],
+        "concurrency": 1,
+        "timeoutSec": 1
+    }))
+    .await
+    .unwrap();
+    assert!(res.is_error);
+    assert!(res.text.contains("[TIMEOUT] slow"));
+}
+
+#[tokio::test]
+async fn run_command_does_not_hang_on_grandchild_holding_pipes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = CommandManager::new(tmp.path().join("state"), tmp.path().to_path_buf(), 5000);
+    let started = std::time::Instant::now();
+    let res = mgr
+        .execute_run_command(
+            "sess-grandchild",
+            &json!({
+                "CommandLine": "(sleep 10 &) && echo parent_done",
+                "toolSummary": "grandchild pipe test",
+                "WaitMsBeforeAsync": 5000
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!res.is_error, "unexpected error: {}", res.text);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(6),
+        "run_command hung waiting on grandchild pipe: {:?}",
+        started.elapsed()
+    );
+}

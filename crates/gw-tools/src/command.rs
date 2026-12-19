@@ -23,6 +23,9 @@ pub const DEFAULT_HOLD_MS: u64 = 45_000;
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 10_240;
 pub const TAIL_PREVIEW_BYTES: usize = 1_000;
 pub const MAX_IN_MEMORY_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const DRAIN_TIMEOUT_AFTER_EXIT: Duration = Duration::from_secs(2);
+const COMPLETED_TASK_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_COMPLETED_TASKS_PER_SESSION: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -57,6 +60,7 @@ struct TaskRuntimeState {
     full_result_delivered: bool,
     output_buf: Vec<u8>,
     last_progress: Instant,
+    completed_at: Option<Instant>,
     pid: Option<u32>,
 }
 
@@ -163,7 +167,40 @@ impl SessionEntry {
             if let Some(p) = pid {
                 kill_process_group(p);
             }
+            if let Ok(mut stdin_guard) = task.stdin.try_lock() {
+                let _ = stdin_guard.take();
+            }
             task.notify_done.notify_waiters();
+        }
+    }
+
+    fn evict_completed_tasks(&self) {
+        let now = Instant::now();
+        let mut guard = self.inner.lock().unwrap();
+        let mut completed: Vec<(usize, Instant)> = Vec::new();
+        for (&step, task) in &guard.tasks_by_step {
+            let rt = task.runtime.lock().unwrap();
+            if rt.status != TaskStatus::Running {
+                let finished_at = rt.completed_at.unwrap_or(now);
+                completed.push((step, finished_at));
+            }
+        }
+        // Drop entries past TTL
+        let mut survivors: Vec<(usize, Instant)> = Vec::new();
+        for (step, finished_at) in completed {
+            if now.duration_since(finished_at) > COMPLETED_TASK_TTL {
+                guard.tasks_by_step.remove(&step);
+            } else {
+                survivors.push((step, finished_at));
+            }
+        }
+        // Enforce bounded cap on remaining completed/canceled tasks
+        if survivors.len() > MAX_COMPLETED_TASKS_PER_SESSION {
+            survivors.sort_by_key(|&(step, finished_at)| (finished_at, step));
+            let to_evict = survivors.len() - MAX_COMPLETED_TASKS_PER_SESSION;
+            for (step, _) in survivors.into_iter().take(to_evict) {
+                guard.tasks_by_step.remove(&step);
+            }
         }
     }
 }
@@ -350,6 +387,7 @@ impl CommandManager {
                 full_result_delivered: false,
                 output_buf: Vec::new(),
                 last_progress: Instant::now(),
+                completed_at: None,
                 pid,
             }),
             stdin: tokio::sync::Mutex::new(child_stdin),
@@ -373,11 +411,25 @@ impl CommandManager {
         let waiter_session = session.clone();
         tokio::spawn(async move {
             let status_res = child.wait().await;
-            if let Some(h) = stdout_handle {
-                let _ = h.await;
+            // Close child stdin immediately so pipe FDs are never retained after exit.
+            let _ = waiter_task.stdin.lock().await.take();
+            if let Some(mut h) = stdout_handle {
+                let abort = h.abort_handle();
+                if tokio::time::timeout(DRAIN_TIMEOUT_AFTER_EXIT, &mut h)
+                    .await
+                    .is_err()
+                {
+                    abort.abort();
+                }
             }
-            if let Some(h) = stderr_handle {
-                let _ = h.await;
+            if let Some(mut h) = stderr_handle {
+                let abort = h.abort_handle();
+                if tokio::time::timeout(DRAIN_TIMEOUT_AFTER_EXIT, &mut h)
+                    .await
+                    .is_err()
+                {
+                    abort.abort();
+                }
             }
 
             let (final_status, exit_code, was_bg, clean_output) = {
@@ -409,9 +461,12 @@ impl CommandManager {
                 } else {
                     rt.status = TaskStatus::Done;
                 }
+                rt.completed_at = Some(Instant::now());
                 let out_str = String::from_utf8_lossy(&rt.output_buf).into_owned();
                 (rt.status, rt.exit_code, rt.backgrounded, out_str)
             };
+
+            waiter_session.evict_completed_tasks();
 
             if was_bg && !waiter_task.is_daemon {
                 let ts = format_utc_timestamp();
@@ -469,6 +524,7 @@ impl CommandManager {
             let mut guard = session.inner.lock().unwrap();
             guard.tasks_by_step.insert(step_index, task.clone());
         }
+        session.evict_completed_tasks();
 
         if notification_sec > 0 {
             let nt = task.clone();
@@ -705,11 +761,16 @@ impl CommandManager {
                 if let Some(p) = pid {
                     kill_process_group(p);
                 }
+                let _ = task.stdin.lock().await.take();
                 let _ = wait_for_task(&task, Duration::from_millis(1_500)).await;
                 {
                     let mut rt = task.runtime.lock().unwrap();
                     rt.status = TaskStatus::Canceled;
+                    if rt.completed_at.is_none() {
+                        rt.completed_at = Some(Instant::now());
+                    }
                 }
+                session.evict_completed_tasks();
                 Ok((
                     FileToolOutput::ok(format!("Task \"{}\" cancelled.", task.task_id)),
                     Some(task.task_id.clone()),
@@ -797,7 +858,8 @@ pub async fn execute_run_checks(args: &Value) -> Result<FileToolOutput, String> 
                 .env("TERM", "dumb")
                 .env("PAGER", "cat")
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
 
             let child = match command.spawn() {
                 Ok(c) => c,
@@ -1068,4 +1130,103 @@ fn format_go_duration(dur: Duration) -> String {
 
 fn format_utc_timestamp() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dummy_task(step_index: usize, status: TaskStatus, completed_at: Option<Instant>) -> Arc<ManagedTask> {
+        Arc::new(ManagedTask {
+            task_id: format!("sess/task-{step_index}"),
+            step_index,
+            command_line: "echo test".to_string(),
+            tool_summary: "test".to_string(),
+            is_daemon: false,
+            start_time_utc: format_utc_timestamp(),
+            started_at: Instant::now(),
+            log_uri: format!("file:///tmp/task-{step_index}.log"),
+            step_output_path: PathBuf::from(format!("/tmp/output-{step_index}.txt")),
+            runtime: Mutex::new(TaskRuntimeState {
+                status,
+                exit_code: 0,
+                killed_by_user: false,
+                backgrounded: true,
+                full_result_delivered: false,
+                output_buf: Vec::new(),
+                last_progress: Instant::now(),
+                completed_at,
+                pid: None,
+            }),
+            stdin: tokio::sync::Mutex::new(None),
+            notify_done: Notify::new(),
+        })
+    }
+
+    #[test]
+    fn evict_completed_tasks_enforces_ttl_and_cap() {
+        let session = SessionEntry::new();
+        let now = Instant::now();
+        {
+            let mut guard = session.inner.lock().unwrap();
+            // 1 running task must never be evicted
+            guard.tasks_by_step.insert(0, make_dummy_task(0, TaskStatus::Running, None));
+            // 1 expired completed task must be evicted by TTL
+            guard.tasks_by_step.insert(
+                1,
+                make_dummy_task(1, TaskStatus::Done, Some(now - COMPLETED_TASK_TTL - Duration::from_secs(5))),
+            );
+            // Insert more than MAX_COMPLETED_TASKS_PER_SESSION fresh completed tasks
+            for i in 2..(2 + MAX_COMPLETED_TASKS_PER_SESSION + 5) {
+                let ts = now - Duration::from_secs((100 - i) as u64);
+                guard.tasks_by_step.insert(i, make_dummy_task(i, TaskStatus::Done, Some(ts)));
+            }
+        }
+        session.evict_completed_tasks();
+
+        let guard = session.inner.lock().unwrap();
+        assert!(guard.tasks_by_step.contains_key(&0), "running task must remain");
+        assert!(!guard.tasks_by_step.contains_key(&1), "TTL-expired task must be evicted");
+        let completed_count = guard
+            .tasks_by_step
+            .values()
+            .filter(|t| t.runtime.lock().unwrap().status != TaskStatus::Running)
+            .count();
+        assert_eq!(completed_count, MAX_COMPLETED_TASKS_PER_SESSION);
+    }
+
+    #[tokio::test]
+    async fn run_command_closes_stdin_after_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = CommandManager::new(tmp.path().join("state"), tmp.path().to_path_buf(), 50);
+        // Trigger background transition with a short sleep > 50ms hold
+        let out = mgr
+            .execute_run_command(
+                "sess-stdin",
+                &json!({
+                    "CommandLine": "sleep 0.15 && echo done",
+                    "toolSummary": "stdin close test",
+                    "WaitMsBeforeAsync": 500
+                }),
+            )
+            .await;
+        // Regardless of hold vs bg, wait briefly for task exit and verify stdin was taken
+        let _ = out;
+        let session = mgr.get_or_create_session("sess-stdin");
+        let tasks: Vec<Arc<ManagedTask>> = session
+            .inner
+            .lock()
+            .unwrap()
+            .tasks_by_step
+            .values()
+            .cloned()
+            .collect();
+        for task in tasks {
+            let _ = wait_for_task(&task, Duration::from_secs(3)).await;
+            assert!(
+                task.stdin.lock().await.is_none(),
+                "child stdin must be dropped after process exit"
+            );
+        }
+    }
 }

@@ -1318,7 +1318,8 @@ async fn run_verify_command(
         .env("TERM", "dumb")
         .env("PAGER", "cat")
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     let child = match command.spawn() {
         Ok(c) => c,
