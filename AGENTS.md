@@ -6,7 +6,7 @@ This repository is a Cargo workspace rewriting `gemini-workspace` in Rust:
 
 - `crates/gw-core`: Core configuration (`config.rs`), SQLite persistence & migrations (`db.rs`), OAuth 2.1 provider/router/middleware (`oauth.rs`), and OAuth approval HTML UI (`web.rs`).
 - `crates/gw-tools`: Deterministic local file, search, command execution, skills scanner, and lightweight MCP JSON-RPC 2.0 handler (`stdio` + Axum HTTP).
-- `crates/gw-server`: Thin binary crate producing `gemini-workspace-rs` (`serve`, `stdio`, `doctor`).
+- `crates/gw-server`: Thin binary crate producing both `agent-workspace-mcp` and `gemini-workspace-rs` (`serve`, `stdio`, `doctor`), sharing the exact same entrypoint and runtime.
 
 ## Compatibility Invariants
 

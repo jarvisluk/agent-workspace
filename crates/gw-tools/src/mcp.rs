@@ -52,9 +52,9 @@ pub struct McpServerConfig {
 impl Default for McpServerConfig {
     fn default() -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));
-        let state_root = std::env::temp_dir().join("gemini-workspace-rs");
+        let state_root = std::env::temp_dir().join("agent-workspace-mcp");
         Self {
-            name: "gemini-workspace".to_string(),
+            name: "agent-workspace".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             machine_name: "local".to_string(),
             state_root,

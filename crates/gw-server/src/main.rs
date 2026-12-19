@@ -18,6 +18,18 @@ use url::Url;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn binary_name() -> String {
+    std::env::args()
+        .next()
+        .and_then(|arg| {
+            std::path::Path::new(&arg)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "agent-workspace-mcp".to_string())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -28,7 +40,7 @@ async fn main() -> Result<()> {
         "stdio" => run_stdio().await,
         "doctor" => run_doctor(),
         "-V" | "--version" | "version" => {
-            println!("gemini-workspace-rs {VERSION}");
+            println!("{} {VERSION}", binary_name());
             Ok(())
         }
         "-h" | "--help" | "help" => {
@@ -44,13 +56,14 @@ async fn main() -> Result<()> {
 }
 
 fn print_usage() {
+    let bin = binary_name();
     println!(
         "\
-gemini-workspace-rs {VERSION}
-High-performance Rust MCP + OAuth 2.1 server (drop-in replacement for gemini-workspace)
+{bin} {VERSION}
+High-performance Rust Agent Workspace MCP + OAuth 2.1 server (Gemini Workspace compatible)
 
 USAGE:
-    gemini-workspace-rs <COMMAND>
+    {bin} <COMMAND>
 
 COMMANDS:
     serve     Start the HTTP MCP + OAuth 2.1 server (default)
@@ -78,7 +91,7 @@ fn build_mcp_config(cfg: &ServerConfig) -> McpServerConfig {
         .unwrap_or_else(|| "local".to_string());
 
     McpServerConfig {
-        name: "gemini-workspace".to_string(),
+        name: "agent-workspace".to_string(),
         version: VERSION.to_string(),
         machine_name,
         state_root: cfg.state_dir.clone(),
@@ -148,7 +161,9 @@ async fn run_serve() -> Result<()> {
         .await
         .with_context(|| format!("failed to bind TCP listener on {addr}"))?;
 
+    let bin = binary_name();
     info!(
+        bin = %bin,
         version = VERSION,
         bind = %addr,
         public_base_url = %public_base_url,
@@ -160,7 +175,7 @@ async fn run_serve() -> Result<()> {
         oauth_refresh_tokens = counts.refresh_tokens,
         mcp_tools = mcp_handler.tools().len(),
         local_skills = mcp_handler.discovered_skills().len(),
-        "gemini-workspace-rs listening"
+        "agent-workspace-mcp listening"
     );
 
     axum::serve(listener, app)
@@ -168,7 +183,7 @@ async fn run_serve() -> Result<()> {
         .await
         .context("HTTP server exited with error")?;
 
-    info!("gemini-workspace-rs shut down cleanly");
+    info!(bin = %bin, "agent-workspace-mcp shut down cleanly");
     Ok(())
 }
 
@@ -206,7 +221,7 @@ fn run_doctor() -> Result<()> {
     let counts = provider.store().counts()?;
     let handler = McpHandler::new(build_mcp_config(&cfg));
 
-    println!("gemini-workspace-rs doctor (v{VERSION})");
+    println!("{} doctor (v{VERSION})", binary_name());
     println!("  Config dir:          {}", cfg.config_dir.display());
     println!("  State dir:           {}", cfg.state_dir.display());
     println!("  SQLite DB:           {}", db_file.display());

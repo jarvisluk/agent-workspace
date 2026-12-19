@@ -3,7 +3,11 @@ name = "gw-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "High-performance Rust MCP + OAuth 2.1 server binary for gemini-workspace-rs"
+description = "High-performance Rust Agent Workspace MCP + OAuth 2.1 server binaries (agent-workspace-mcp & gemini-workspace-rs)"
+
+[[bin]]
+name = "agent-workspace-mcp"
+path = "src/main.rs"
 
 [[bin]]
 name = "gemini-workspace-rs"

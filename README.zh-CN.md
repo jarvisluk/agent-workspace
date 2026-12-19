@@ -1,4 +1,4 @@
-# gemini-workspace-rs
+# agent-workspace
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/)
@@ -7,9 +7,9 @@
 
 [English](README.md) | **简体中文**
 
-`gemini-workspace` 的高性能单二进制 **Rust** 重写版本 —— 一款面向 **Gemini Web** 与各类 MCP 客户端的自托管 **Model Context Protocol (MCP)** 服务器，内置 **OAuth 2.1（PKCE S256 + RFC 7591 动态客户端注册）**、SQLite WAL 持久化以及确定性本地开发工具集。
+原名 `gemini-workspace-rs` —— 高性能单二进制 **Rust** 通用 **Agent Workspace MCP** 服务器，同时面向 **Gemini Web**、**Pebble**、**Claude Code**、**Codex**、**OpenCode** 及各类 Model Context Protocol 客户端。提供中立入口 `agent-workspace-mcp` 与向后兼容入口 `gemini-workspace-rs`，内置 **OAuth 2.1（PKCE S256 + RFC 7591 动态客户端注册）**、SQLite WAL 持久化及确定性本地开发工具集。
 
-本仓库专为 Node.js 版 `gemini-workspace` 的**零重绑（Zero-Rebind）平滑替换**而设计：直接替换服务进程，复用原有的 `~/.gemini-workspace` 配置文件与 `~/.local/share/gemini-workspace/gemini-workspace.sqlite` 数据库，所有已绑定的 Gemini OAuth 客户端与刷新令牌无需重新授权即可无缝延续。
+本仓库同时作为 Node.js 版 `gemini-workspace` 的**零重绑（Zero-Rebind）平滑替换**：直接替换服务进程，复用原有的 `~/.gemini-workspace` 配置文件与 `~/.gemini-workspace/gemini-workspace.sqlite` 数据库，所有已绑定的 Gemini OAuth 客户端与刷新令牌无需重新授权即可无缝延续。
 
 ---
 
@@ -27,12 +27,13 @@
 ## 项目架构
 
 ```
-gemini-workspace-rs/
+agent-workspace/
 ├── crates/
 │   ├── gw-core/     # JSONC 配置加载、SQLite WAL OAuth 存储、OAuth 2.1 Axum 路由、
 │   │                # 无锁 Bearer 鉴权中间件、深色主题 OAuth 授权确认页
 │   ├── gw-tools/    # 确定性文件/搜索/编辑/命令/Skills 工具集 + 零拷贝 MCP JSON-RPC 2.0 处理器
-│   └── gw-server/   # 轻量级可执行入口（`gemini-workspace-rs`: serve | stdio | doctor）
+│   └── gw-server/   # 轻量级可执行入口（`agent-workspace-mcp` 与 `gemini-workspace-rs`：
+│                    # serve | stdio | doctor，共享同一入口实现）
 └── Cargo.toml       # 统一 Cargo Workspace（开启 thin-LTO 与符号裁剪）
 ```
 
@@ -59,24 +60,89 @@ gemini-workspace-rs/
 需安装 Rust 工具链（`cargo` + `rustc`，2021 edition）。
 
 ```bash
-git clone https://github.com/jarvisluk/gemini-workspace-rs.git
-cd gemini-workspace-rs
+git clone https://github.com/jarvisluk/agent-workspace.git
+cd agent-workspace
 cargo build --release -j 4
 ```
 
-编译产物位于 `./target/release/gemini-workspace-rs`。
+编译产物位于 `./target/release/agent-workspace-mcp` 与 `./target/release/gemini-workspace-rs`（功能完全一致，`gemini-workspace-rs` 亦可软链接至 `agent-workspace-mcp`）。
 
 ### 常用命令
 
 ```bash
 # 巡检配置、SQLite 中的 OAuth 客户端与令牌数量、本地 Skills 与 MCP 工具列表
-./target/release/gemini-workspace-rs doctor
+./target/release/agent-workspace-mcp doctor
 
 # 启动 HTTP MCP + OAuth 2.1 服务器（默认子命令）
-./target/release/gemini-workspace-rs serve
+./target/release/agent-workspace-mcp serve
 
 # 以 stdio 模式运行 MCP（无需 HTTP / OAuth）
-./target/release/gemini-workspace-rs stdio
+./target/release/agent-workspace-mcp stdio
+```
+
+### 通用 MCP `stdio` 客户端配置
+
+以下客户端可直接以 `agent-workspace-mcp stdio` 方式接入（无需启动 HTTP 服务或配置 OAuth）：
+
+#### Pebble
+
+在 Pebble MCP 配置中添加：
+
+```json
+{
+  "mcpServers": {
+    "agent-workspace": {
+      "command": "agent-workspace-mcp",
+      "args": ["stdio"]
+    }
+  }
+}
+```
+
+#### Claude Code
+
+```bash
+claude mcp add agent-workspace -- agent-workspace-mcp stdio
+```
+
+或在 `.mcp.json` / `~/.claude.json` 中添加：
+
+```json
+{
+  "mcpServers": {
+    "agent-workspace": {
+      "type": "stdio",
+      "command": "agent-workspace-mcp",
+      "args": ["stdio"]
+    }
+  }
+}
+```
+
+#### Codex
+
+在 `~/.codex/config.toml` 中添加：
+
+```toml
+[mcp_servers.agent-workspace]
+command = "agent-workspace-mcp"
+args = ["stdio"]
+```
+
+#### OpenCode
+
+在 `opencode.json` 中添加：
+
+```json
+{
+  "mcp": {
+    "agent-workspace": {
+      "type": "local",
+      "command": ["agent-workspace-mcp", "stdio"],
+      "enabled": true
+    }
+  }
+}
 ```
 
 ### 环境变量

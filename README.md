@@ -1,4 +1,4 @@
-# gemini-workspace-rs
+# agent-workspace
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/)
@@ -7,9 +7,9 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A high-performance, single-binary **Rust** rewrite of `gemini-workspace` — a self-hosted **Model Context Protocol (MCP)** server with **OAuth 2.1 (PKCE S256 + RFC 7591 Dynamic Client Registration)**, SQLite WAL persistence, and deterministic local developer tools for **Gemini Web** and MCP clients.
+Formerly `gemini-workspace-rs` — a high-performance, single-binary **Rust** **Agent Workspace MCP** server for **Gemini Web**, **Pebble**, **Claude Code**, **Codex**, **OpenCode**, and any Model Context Protocol client. Ships both the neutral `agent-workspace-mcp` binary and the drop-in `gemini-workspace-rs` alias with **OAuth 2.1 (PKCE S256 + RFC 7591 Dynamic Client Registration)**, SQLite WAL persistence, and deterministic local developer tools.
 
-Designed as a **zero-rebind drop-in replacement** for the Node.js `gemini-workspace` server: swap the binary, point it at the exact same `~/.gemini-workspace` config and `~/.local/share/gemini-workspace/gemini-workspace.sqlite` database, and every existing Gemini OAuth client and refresh token keeps working seamlessly.
+Designed as a **zero-rebind drop-in replacement** for the Node.js `gemini-workspace` server: swap the binary, point it at the exact same `~/.gemini-workspace` config and `~/.gemini-workspace/gemini-workspace.sqlite` database, and every existing Gemini OAuth client and refresh token keeps working seamlessly.
 
 ---
 
@@ -27,13 +27,14 @@ Designed as a **zero-rebind drop-in replacement** for the Node.js `gemini-worksp
 ## Architecture
 
 ```
-gemini-workspace-rs/
+agent-workspace/
 ├── crates/
 │   ├── gw-core/     # JSONC config loader, SQLite WAL OAuth store, OAuth 2.1 Axum router,
 │   │                # lock-free Bearer verifier middleware, dark-mode consent HTML UI
 │   ├── gw-tools/    # Deterministic file/search/edit/command/skills tools + MCP JSON-RPC 2.0
 │   │                # zero-copy handler (stdio & Axum HTTP)
-│   └── gw-server/   # Thin CLI binary (`gemini-workspace-rs`: serve | stdio | doctor)
+│   └── gw-server/   # Thin CLI binaries (`agent-workspace-mcp` & `gemini-workspace-rs`:
+│                    # serve | stdio | doctor) sharing the same entrypoint
 └── Cargo.toml       # Unified workspace with thin-LTO stripped release profile
 ```
 
@@ -60,24 +61,89 @@ gemini-workspace-rs/
 Requires Rust (`cargo` + `rustc`, 2021 edition).
 
 ```bash
-git clone https://github.com/jarvisluk/gemini-workspace-rs.git
-cd gemini-workspace-rs
+git clone https://github.com/jarvisluk/agent-workspace.git
+cd agent-workspace
 cargo build --release -j 4
 ```
 
-The compiled binary is at `./target/release/gemini-workspace-rs`.
+The compiled binaries are at `./target/release/agent-workspace-mcp` and `./target/release/gemini-workspace-rs` (identical functionality; `gemini-workspace-rs` can also be symlinked to `agent-workspace-mcp`).
 
 ### CLI Commands
 
 ```bash
 # Inspect config, SQLite OAuth clients/tokens, discovered skills, and MCP tools
-./target/release/gemini-workspace-rs doctor
+./target/release/agent-workspace-mcp doctor
 
 # Start the HTTP MCP + OAuth 2.1 server (default subcommand)
-./target/release/gemini-workspace-rs serve
+./target/release/agent-workspace-mcp serve
 
 # Run MCP over stdio (no HTTP / OAuth required)
-./target/release/gemini-workspace-rs stdio
+./target/release/agent-workspace-mcp stdio
+```
+
+### Universal MCP `stdio` Client Configuration
+
+Use `agent-workspace-mcp stdio` directly with any MCP-compatible agent client (no HTTP server or OAuth setup required):
+
+#### Pebble
+
+Add to your Pebble MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "agent-workspace": {
+      "command": "agent-workspace-mcp",
+      "args": ["stdio"]
+    }
+  }
+}
+```
+
+#### Claude Code
+
+```bash
+claude mcp add agent-workspace -- agent-workspace-mcp stdio
+```
+
+Or in `.mcp.json` / `~/.claude.json`:
+
+```json
+{
+  "mcpServers": {
+    "agent-workspace": {
+      "type": "stdio",
+      "command": "agent-workspace-mcp",
+      "args": ["stdio"]
+    }
+  }
+}
+```
+
+#### Codex
+
+Add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.agent-workspace]
+command = "agent-workspace-mcp"
+args = ["stdio"]
+```
+
+#### OpenCode
+
+Add to `opencode.json`:
+
+```json
+{
+  "mcp": {
+    "agent-workspace": {
+      "type": "local",
+      "command": ["agent-workspace-mcp", "stdio"],
+      "enabled": true
+    }
+  }
+}
 ```
 
 ### Environment Variables
