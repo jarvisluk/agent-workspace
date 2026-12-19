@@ -91,6 +91,25 @@ codesign -d -r- ~/.local/bin/agent-workspace-mcp
 
 # Run MCP over stdio (no HTTP / OAuth required)
 ./target/release/agent-workspace-mcp stdio
+
+# macOS TCC permission onboarding & reset (Linux reports unsupported cleanly)
+./target/release/agent-workspace-mcp permissions status
+./target/release/agent-workspace-mcp permissions guide --permission screen_recording
+./target/release/agent-workspace-mcp permissions open accessibility
+./target/release/agent-workspace-mcp permissions reset all --bundle-id dev.agent-workspace-mcp.server
+```
+
+#### macOS Drag-to-Grant Helper App
+
+On macOS, build and Developer-ID sign the floating drag-to-grant panel (`Screen Recording`, `Accessibility`, `Full Disk Access`, and `Files & Folders`) modeled after Pebble's TCC onboarding flow:
+
+```bash
+./scripts/build-macos-permissions-app.sh
+# Optional automated UI snapshot verification on macOS:
+~/.local/bin/AgentWorkspacePermissions.app/Contents/MacOS/AgentWorkspacePermissions \
+  --binary ~/.local/bin/agent-workspace-mcp \
+  --bundle-id dev.agent-workspace-mcp.server \
+  --snapshot /tmp/agent-workspace-permissions.png
 ```
 
 ### Universal MCP `stdio` Client Configuration

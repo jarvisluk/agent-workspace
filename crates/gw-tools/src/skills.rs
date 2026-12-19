@@ -90,6 +90,13 @@ fn scan_skill_root_with_timeout(
     root: PathBuf,
     timeout: std::time::Duration,
 ) -> Option<Vec<DiscoveredSkill>> {
+    let root_norm = root.to_string_lossy().replace('\\', "/");
+    if root_norm.contains("/CoreDevice/DeviceFS")
+        || root_norm.contains("/Library/Developer/CoreDevice/DeviceFS")
+        || root_norm.ends_with("CoreDevice/DeviceFS")
+    {
+        return Some(Vec::new());
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut found = Vec::new();

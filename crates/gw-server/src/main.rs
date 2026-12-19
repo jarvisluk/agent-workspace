@@ -1,3 +1,5 @@
+mod permissions;
+
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -39,6 +41,10 @@ async fn main() -> Result<()> {
         "serve" => run_serve().await,
         "stdio" => run_stdio().await,
         "doctor" => run_doctor(),
+        "permissions" => {
+            let rest: Vec<String> = args.collect();
+            permissions::run_permissions_command(&rest)
+        }
         "-V" | "--version" | "version" => {
             println!("{} {VERSION}", binary_name());
             Ok(())
@@ -68,9 +74,10 @@ USAGE:
 COMMANDS:
     serve     Start the HTTP MCP + OAuth 2.1 server (default)
     stdio     Run the MCP JSON-RPC 2.0 server over stdin/stdout
-    doctor    Inspect config, SQLite OAuth state, discovered skills, and MCP tools
-    version   Print version information
-    help      Print this help message"
+    doctor       Inspect config, SQLite OAuth state, discovered skills, and MCP tools
+    permissions  macOS TCC permission status, drag-to-grant guide, System Settings & reset
+    version      Print version information
+    help         Print this help message"
     );
 }
 

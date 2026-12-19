@@ -235,6 +235,19 @@ fn run_batch_search_sync(
     Ok(FileToolOutput::ok(combined))
 }
 
+fn should_skip_walk_entry(path: &Path, name: &str) -> bool {
+    if matches!(
+        name,
+        ".git" | "node_modules" | "target" | ".next" | "dist" | "__pycache__"
+    ) {
+        return true;
+    }
+    let normalized = to_posix_string(path);
+    normalized.contains("/CoreDevice/DeviceFS")
+        || normalized.contains("/Library/Developer/CoreDevice/DeviceFS")
+        || normalized.ends_with("CoreDevice/DeviceFS")
+}
+
 fn load_or_build_workspace(root: &Path, cwd: &Path) -> Arc<CachedWorkspace> {
     if let Some(cached) = get_workspace(root, cwd) {
         return cached;
@@ -257,10 +270,7 @@ fn load_or_build_workspace(root: &Path, cwd: &Path) -> Arc<CachedWorkspace> {
             .git_exclude(true)
             .filter_entry(|entry| {
                 let name = entry.file_name().to_string_lossy();
-                !matches!(
-                    name.as_ref(),
-                    ".git" | "node_modules" | "target" | ".next" | "dist" | "__pycache__"
-                )
+                !should_skip_walk_entry(entry.path(), name.as_ref())
             });
 
         for entry in builder.build().flatten() {
@@ -1079,5 +1089,56 @@ fn file_type_extensions(ft: &str) -> &'static [&'static str] {
         "css" => &["css", "scss", "less"],
         "sh" | "shell" | "bash" | "zsh" => &["sh", "bash", "zsh"],
         _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_default_dirs_and_coredevice_devicefs_mount() {
+        assert!(should_skip_walk_entry(Path::new("/repo/.git"), ".git"));
+        assert!(should_skip_walk_entry(
+            Path::new("/repo/node_modules"),
+            "node_modules"
+        ));
+        assert!(should_skip_walk_entry(
+            Path::new("/Users/me/Library/Developer/CoreDevice/DeviceFS"),
+            "DeviceFS"
+        ));
+        assert!(should_skip_walk_entry(
+            Path::new("/Users/me/Library/Developer/CoreDevice/DeviceFS/iphone-1"),
+            "iphone-1"
+        ));
+        assert!(should_skip_walk_entry(
+            Path::new("CoreDevice/DeviceFS"),
+            "DeviceFS"
+        ));
+        assert!(!should_skip_walk_entry(
+            Path::new("/Users/me/Library/Developer/Xcode"),
+            "Xcode"
+        ));
+    }
+
+    #[test]
+    fn load_or_build_workspace_skips_coredevice_devicefs_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("src/main.rs");
+        let bad = dir
+            .path()
+            .join("Library/Developer/CoreDevice/DeviceFS/mounted/secret.txt");
+        fs::create_dir_all(good.parent().unwrap()).unwrap();
+        fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        fs::write(&good, "fn main() {}").unwrap();
+        fs::write(&bad, "should_never_be_walked").unwrap();
+
+        let ws = load_or_build_workspace(dir.path(), dir.path());
+        let rels: Vec<&str> = ws.files.iter().map(|f| f.rel.as_str()).collect();
+        assert!(rels.contains(&"src/main.rs"), "expected src/main.rs in {rels:?}");
+        assert!(
+            !rels.iter().any(|p| p.contains("CoreDevice/DeviceFS")),
+            "CoreDevice/DeviceFS should be skipped, got {rels:?}"
+        );
     }
 }

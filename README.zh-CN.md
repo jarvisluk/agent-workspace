@@ -90,6 +90,25 @@ codesign -d -r- ~/.local/bin/agent-workspace-mcp
 
 # 以 stdio 模式运行 MCP（无需 HTTP / OAuth）
 ./target/release/agent-workspace-mcp stdio
+
+# macOS TCC 权限巡检、拖动授权引导与换签名重置（Linux 下自动报告 unsupported）
+./target/release/agent-workspace-mcp permissions status
+./target/release/agent-workspace-mcp permissions guide --permission screen_recording
+./target/release/agent-workspace-mcp permissions open accessibility
+./target/release/agent-workspace-mcp permissions reset all --bundle-id dev.agent-workspace-mcp.server
+```
+
+#### macOS 拖动授权引导应用
+
+在 macOS 上可编译并使用 Developer ID 签名悬浮拖动授权面板（覆盖屏幕录制、辅助功能、完全磁盘访问及文件与文件夹，复刻 Pebble 的 TCC 引导与重置流程）：
+
+```bash
+./scripts/build-macos-permissions-app.sh
+# 可选：在 macOS 上导出 UI 截图用于验证
+~/.local/bin/AgentWorkspacePermissions.app/Contents/MacOS/AgentWorkspacePermissions \
+  --binary ~/.local/bin/agent-workspace-mcp \
+  --bundle-id dev.agent-workspace-mcp.server \
+  --snapshot /tmp/agent-workspace-permissions.png
 ```
 
 ### 通用 MCP `stdio` 客户端配置
