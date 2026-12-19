@@ -26,6 +26,8 @@ pub const MAX_IN_MEMORY_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const DRAIN_TIMEOUT_AFTER_EXIT: Duration = Duration::from_secs(2);
 const COMPLETED_TASK_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_COMPLETED_TASKS_PER_SESSION: usize = 32;
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const MAX_SESSIONS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -84,6 +86,7 @@ struct SessionInner {
     step_counter: isize,
     tasks_by_step: HashMap<usize, Arc<ManagedTask>>,
     notices: Vec<SessionNotice>,
+    last_used: Instant,
 }
 
 struct SessionEntry {
@@ -98,8 +101,22 @@ impl SessionEntry {
                 step_counter: -2,
                 tasks_by_step: HashMap::new(),
                 notices: Vec::new(),
+                last_used: Instant::now(),
             }),
         }
+    }
+
+    fn touch(&self) {
+        self.inner.lock().unwrap().last_used = Instant::now();
+    }
+
+    fn last_used_and_has_running(&self) -> (Instant, bool) {
+        let guard = self.inner.lock().unwrap();
+        let has_running = guard
+            .tasks_by_step
+            .values()
+            .any(|t| t.runtime.lock().unwrap().status == TaskStatus::Running);
+        (guard.last_used, has_running)
     }
 
     fn next_step(&self) -> (String, usize) {
@@ -231,15 +248,52 @@ impl CommandManager {
     }
 
     pub fn active_session_count(&self) -> usize {
-        self.sessions.lock().unwrap().len()
+        let mut guard = self.sessions.lock().unwrap();
+        Self::evict_idle_sessions_locked(&mut guard, None);
+        guard.len()
+    }
+
+    fn evict_idle_sessions_locked(
+        sessions: &mut HashMap<String, Arc<SessionEntry>>,
+        current_key: Option<&str>,
+    ) {
+        let now = Instant::now();
+        let mut idle_candidates: Vec<(String, Instant)> = Vec::new();
+        for (key, entry) in sessions.iter() {
+            if current_key == Some(key.as_str()) {
+                continue;
+            }
+            let (last_used, has_running) = entry.last_used_and_has_running();
+            if !has_running {
+                idle_candidates.push((key.clone(), last_used));
+            }
+        }
+        let mut survivors: Vec<(String, Instant)> = Vec::new();
+        for (key, last_used) in idle_candidates {
+            if now.duration_since(last_used) > SESSION_IDLE_TTL {
+                sessions.remove(&key);
+            } else {
+                survivors.push((key, last_used));
+            }
+        }
+        if sessions.len() > MAX_SESSIONS {
+            survivors.sort_by_key(|(_, last_used)| *last_used);
+            let to_evict = sessions.len() - MAX_SESSIONS;
+            for (key, _) in survivors.into_iter().take(to_evict) {
+                sessions.remove(&key);
+            }
+        }
     }
 
     fn get_or_create_session(&self, mcp_session_id: &str) -> Arc<SessionEntry> {
         let mut guard = self.sessions.lock().unwrap();
-        guard
+        let entry = guard
             .entry(mcp_session_id.to_string())
             .or_insert_with(|| Arc::new(SessionEntry::new()))
-            .clone()
+            .clone();
+        entry.touch();
+        Self::evict_idle_sessions_locked(&mut guard, Some(mcp_session_id));
+        entry
     }
 
     pub fn drop_session(&self, mcp_session_id: &str) {
@@ -1228,5 +1282,79 @@ mod tests {
                 "child stdin must be dropped after process exit"
             );
         }
+    }
+
+    #[test]
+    fn evict_idle_sessions_drops_expired_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = CommandManager::new(tmp.path().join("state"), tmp.path().to_path_buf(), 50);
+        let now = Instant::now();
+        {
+            let mut guard = mgr.sessions.lock().unwrap();
+            let fresh = Arc::new(SessionEntry::new());
+            fresh.inner.lock().unwrap().last_used = now;
+            guard.insert("fresh".to_string(), fresh);
+
+            let expired = Arc::new(SessionEntry::new());
+            expired.inner.lock().unwrap().last_used = now - SESSION_IDLE_TTL - Duration::from_secs(5);
+            guard.insert("expired".to_string(), expired);
+        }
+        assert_eq!(mgr.active_session_count(), 1);
+        let guard = mgr.sessions.lock().unwrap();
+        assert!(guard.contains_key("fresh"));
+        assert!(!guard.contains_key("expired"));
+    }
+
+    #[test]
+    fn evict_idle_sessions_enforces_max_cap_oldest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = CommandManager::new(tmp.path().join("state"), tmp.path().to_path_buf(), 50);
+        let now = Instant::now();
+        {
+            let mut guard = mgr.sessions.lock().unwrap();
+            for i in 0..(MAX_SESSIONS + 10) {
+                let entry = Arc::new(SessionEntry::new());
+                // Older indices have older last_used timestamps
+                entry.inner.lock().unwrap().last_used =
+                    now - Duration::from_secs((MAX_SESSIONS + 20 - i) as u64);
+                guard.insert(format!("sess-{i}"), entry);
+            }
+        }
+        assert_eq!(mgr.active_session_count(), MAX_SESSIONS);
+        let guard = mgr.sessions.lock().unwrap();
+        assert!(!guard.contains_key("sess-0"), "oldest idle session must be evicted");
+        assert!(
+            guard.contains_key(&format!("sess-{}", MAX_SESSIONS + 9)),
+            "newest session must remain"
+        );
+    }
+
+    #[test]
+    fn evict_idle_sessions_protects_sessions_with_running_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = CommandManager::new(tmp.path().join("state"), tmp.path().to_path_buf(), 50);
+        let now = Instant::now();
+        {
+            let mut guard = mgr.sessions.lock().unwrap();
+            // Expired session WITH a running task must be protected
+            let busy = Arc::new(SessionEntry::new());
+            {
+                let mut inner = busy.inner.lock().unwrap();
+                inner.last_used = now - SESSION_IDLE_TTL - Duration::from_secs(60);
+                inner
+                    .tasks_by_step
+                    .insert(0, make_dummy_task(0, TaskStatus::Running, None));
+            }
+            guard.insert("busy".to_string(), busy);
+
+            // Expired idle session must be evicted
+            let idle = Arc::new(SessionEntry::new());
+            idle.inner.lock().unwrap().last_used = now - SESSION_IDLE_TTL - Duration::from_secs(60);
+            guard.insert("idle".to_string(), idle);
+        }
+        assert_eq!(mgr.active_session_count(), 1);
+        let guard = mgr.sessions.lock().unwrap();
+        assert!(guard.contains_key("busy"), "session with running task must not be evicted");
+        assert!(!guard.contains_key("idle"), "expired idle session must be evicted");
     }
 }
