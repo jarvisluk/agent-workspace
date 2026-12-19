@@ -68,6 +68,18 @@ cargo build --release -j 4
 
 The compiled binaries are at `./target/release/agent-workspace-mcp` and `./target/release/gemini-workspace-rs` (identical functionality; `gemini-workspace-rs` can also be symlinked to `agent-workspace-mcp`).
 
+#### macOS Code Signing (Preserve TCC Permissions Across Rebuilds)
+
+Ad-hoc `linker-signed` binaries pin macOS TCC grants to `cdhash`, so every rebuild prompts again. On macOS, sign the installed binary with a stable Developer ID identity and fixed identifier so TCC anchors on `identifier` + `subject.OU` instead:
+
+```bash
+codesign --force --options runtime --timestamp \
+  --identifier "dev.agent-workspace-mcp.server" \
+  --sign "Developer ID Application: <Name> (<TEAM_ID>)" \
+  ~/.local/bin/agent-workspace-mcp
+codesign -d -r- ~/.local/bin/agent-workspace-mcp
+```
+
 ### CLI Commands
 
 ```bash

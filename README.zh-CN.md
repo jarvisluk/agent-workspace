@@ -67,6 +67,18 @@ cargo build --release -j 4
 
 编译产物位于 `./target/release/agent-workspace-mcp` 与 `./target/release/gemini-workspace-rs`（功能完全一致，`gemini-workspace-rs` 亦可软链接至 `agent-workspace-mcp`）。
 
+#### macOS 代码签名（避免每次重编丢失 TCC 权限）
+
+仅含 ad-hoc `linker-signed` 的二进制会将 macOS TCC 授权绑定到 `cdhash`，导致每次重新编译都失效。在 macOS 上建议使用固定的 Developer ID 证书与 Identifier 签名，让 TCC 锚定到 `identifier` + `subject.OU`：
+
+```bash
+codesign --force --options runtime --timestamp \
+  --identifier "dev.agent-workspace-mcp.server" \
+  --sign "Developer ID Application: <Name> (<TEAM_ID>)" \
+  ~/.local/bin/agent-workspace-mcp
+codesign -d -r- ~/.local/bin/agent-workspace-mcp
+```
+
 ### 常用命令
 
 ```bash
