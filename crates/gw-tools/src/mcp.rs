@@ -10,22 +10,31 @@
 //! is intentionally deferred to an optional phase-2 crate (e.g. `gw-codemode`).
 
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::batch_search::execute_batch_search;
-use crate::command::{execute_run_checks, CommandManager, DEFAULT_HOLD_MS};
+use crate::command::{
+    execute_run_checks, CommandManager, DEFAULT_HOLD_MS, DEFAULT_SESSION_IDLE_TTL_MS,
+};
 use crate::files::{
     execute_apply_edits, execute_edit_file, execute_quick_outline, execute_read_file,
     execute_read_slices, execute_write_file, FileToolOutput,
@@ -45,6 +54,7 @@ pub struct McpServerConfig {
     pub state_root: PathBuf,
     pub default_workspace: PathBuf,
     pub hold_ms: u64,
+    pub session_idle_ttl_ms: u64,
     pub skills: SkillsDiscoveryConfig,
     pub auto_approve_tools: HashSet<String>,
 }
@@ -60,6 +70,7 @@ impl Default for McpServerConfig {
             state_root,
             default_workspace: cwd,
             hold_ms: DEFAULT_HOLD_MS,
+            session_idle_ttl_ms: DEFAULT_SESSION_IDLE_TTL_MS,
             skills: SkillsDiscoveryConfig::default(),
             auto_approve_tools: HashSet::new(),
         }
@@ -101,10 +112,11 @@ pub struct McpHandler {
 
 impl McpHandler {
     pub fn new(config: McpServerConfig) -> Self {
-        let commands = CommandManager::new(
+        let commands = CommandManager::with_session_ttl(
             config.state_root.clone(),
             config.default_workspace.clone(),
             config.hold_ms,
+            Duration::from_millis(config.session_idle_ttl_ms.max(1_000)),
         );
         let discovered_skills = discover_local_skills(&config.skills);
         let skills_section = format_skills_for_instructions(&discovered_skills);
@@ -144,6 +156,10 @@ impl McpHandler {
 
     pub fn active_session_count(&self) -> usize {
         self.commands.active_session_count()
+    }
+
+    pub fn evict_idle_sessions(&self) -> usize {
+        self.commands.evict_idle_sessions()
     }
 
     pub fn drop_session(&self, session_id: &str) {
@@ -430,13 +446,38 @@ impl McpHandler {
         let mut suppress_notice_task_id: Option<String> = None;
 
         let outcome: Result<FileToolOutput, String> = match name {
-            "read_file" => execute_read_file(args),
-            "write_file" => execute_write_file(args),
-            "edit_file" => execute_edit_file(args),
+            "read_file" => {
+                let args = args.clone();
+                tokio::task::spawn_blocking(move || execute_read_file(&args))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("read_file task failed: {e}")))
+            }
+            "write_file" => {
+                let args = args.clone();
+                tokio::task::spawn_blocking(move || execute_write_file(&args))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("write_file task failed: {e}")))
+            }
+            "edit_file" => {
+                let args = args.clone();
+                tokio::task::spawn_blocking(move || execute_edit_file(&args))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("edit_file task failed: {e}")))
+            }
             "batch_search" => execute_batch_search(args).await,
             "apply_edits" => execute_apply_edits(args).await,
-            "read_slices" => execute_read_slices(args),
-            "quick_outline" => execute_quick_outline(args),
+            "read_slices" => {
+                let args = args.clone();
+                tokio::task::spawn_blocking(move || execute_read_slices(&args))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("read_slices task failed: {e}")))
+            }
+            "quick_outline" => {
+                let args = args.clone();
+                tokio::task::spawn_blocking(move || execute_quick_outline(&args))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("quick_outline task failed: {e}")))
+            }
             "run_checks" => execute_run_checks(args).await,
             "run_command" => self.commands.execute_run_command(session_id, args).await,
             "manage_task" => match self.commands.execute_manage_task(session_id, args).await {
@@ -558,6 +599,79 @@ async fn handle_healthz(State(handler): State<Arc<McpHandler>>) -> impl IntoResp
     }))
 }
 
+struct SseReceiverStream(mpsc::Receiver<Result<Event, Infallible>>);
+
+impl Stream for SseReceiverStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostRequestKind {
+    ParseError,
+    Notification,
+    Initialize,
+    Request,
+}
+
+fn classify_post_request(raw_req: &[u8]) -> PostRequestKind {
+    let trimmed = trim_ascii_whitespace(raw_req);
+    if trimmed.is_empty() {
+        return PostRequestKind::ParseError;
+    }
+    if trimmed[0] == b'[' {
+        return match serde_json::from_slice::<Value>(trimmed) {
+            Ok(Value::Array(items)) => {
+                if items.iter().all(|item| item.get("id").is_none()) && !items.is_empty() {
+                    PostRequestKind::Notification
+                } else {
+                    PostRequestKind::Request
+                }
+            }
+            _ => PostRequestKind::ParseError,
+        };
+    }
+    match serde_json::from_slice::<LiteJsonRpcRequest<'_>>(trimmed) {
+        Ok(req) => {
+            if req.id.is_none() {
+                PostRequestKind::Notification
+            } else if req.method == Some("initialize") {
+                PostRequestKind::Initialize
+            } else {
+                PostRequestKind::Request
+            }
+        }
+        Err(_) => PostRequestKind::ParseError,
+    }
+}
+
+fn accepts_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+}
+
+fn attach_session_header(response: &mut Response, sid: Option<String>) {
+    if let Some(sid) = sid {
+        if let Ok(val) = HeaderValue::from_str(&sid) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static(MCP_SESSION_HEADER), val);
+        }
+    }
+}
+
+fn single_event_sse_response(resp_bytes: Vec<u8>) -> Response {
+    let payload = String::from_utf8_lossy(&resp_bytes).into_owned();
+    let (tx, rx) = mpsc::channel(1);
+    let _ = tx.try_send(Ok(Event::default().event("message").data(payload)));
+    Sse::new(SseReceiverStream(rx)).into_response()
+}
+
 async fn handle_mcp_http(
     State(handler): State<Arc<McpHandler>>,
     method: Method,
@@ -591,35 +705,91 @@ async fn handle_mcp_http(
             StatusCode::OK.into_response()
         }
         Method::POST => {
-            let (resp_opt, minted_sid) = handler
-                .handle_jsonrpc_bytes(incoming_session_id.as_deref(), &body)
-                .await;
+            let want_sse = accepts_event_stream(&headers);
+            let kind = classify_post_request(&body);
 
-            let mut response = match resp_opt {
-                Some(resp_bytes) => {
-                    let status = if resp_bytes.windows(6).any(|w| w == b"-32700") {
-                        StatusCode::BAD_REQUEST
-                    } else {
-                        StatusCode::OK
-                    };
-                    (
-                        status,
+            match kind {
+                PostRequestKind::ParseError => {
+                    let mut response = (
+                        StatusCode::BAD_REQUEST,
                         [(axum::http::header::CONTENT_TYPE, "application/json")],
-                        resp_bytes,
+                        jsonrpc_error_bytes(b"null", -32700, "Parse error"),
                     )
-                        .into_response()
-                }
-                None => StatusCode::ACCEPTED.into_response(),
-            };
-
-            if let Some(sid) = minted_sid.or(incoming_session_id) {
-                if let Ok(val) = HeaderValue::from_str(&sid) {
+                        .into_response();
+                    attach_session_header(&mut response, incoming_session_id);
                     response
-                        .headers_mut()
-                        .insert(HeaderName::from_static(MCP_SESSION_HEADER), val);
+                }
+                PostRequestKind::Notification => {
+                    let _ = handler
+                        .handle_jsonrpc_bytes(incoming_session_id.as_deref(), &body)
+                        .await;
+                    let mut response = StatusCode::ACCEPTED.into_response();
+                    attach_session_header(&mut response, incoming_session_id);
+                    response
+                }
+                PostRequestKind::Initialize => {
+                    let (resp_opt, minted_sid) = handler
+                        .handle_jsonrpc_bytes(incoming_session_id.as_deref(), &body)
+                        .await;
+                    let mut response = match resp_opt {
+                        Some(resp_bytes) if want_sse => single_event_sse_response(resp_bytes),
+                        Some(resp_bytes) => (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            resp_bytes,
+                        )
+                            .into_response(),
+                        None => StatusCode::ACCEPTED.into_response(),
+                    };
+                    attach_session_header(&mut response, minted_sid.or(incoming_session_id));
+                    response
+                }
+                PostRequestKind::Request if want_sse => {
+                    // Streamable HTTP SSE mode (matches @modelcontextprotocol/sdk default):
+                    // flush HTTP 200 text/event-stream headers immediately and emit periodic
+                    // keepalive comments while the tool call runs.
+                    let (tx, rx) = mpsc::channel(2);
+                    let handler_bg = Arc::clone(&handler);
+                    let sid_bg = incoming_session_id.clone();
+                    let body_bg = body;
+                    tokio::spawn(async move {
+                        let (resp_opt, _) = handler_bg
+                            .handle_jsonrpc_bytes(sid_bg.as_deref(), &body_bg)
+                            .await;
+                        if let Some(resp_bytes) = resp_opt {
+                            let payload = String::from_utf8_lossy(&resp_bytes).into_owned();
+                            let _ = tx
+                                .send(Ok(Event::default().event("message").data(payload)))
+                                .await;
+                        }
+                    });
+                    let mut response = Sse::new(SseReceiverStream(rx))
+                        .keep_alive(
+                            KeepAlive::new()
+                                .interval(Duration::from_secs(10))
+                                .text("ping"),
+                        )
+                        .into_response();
+                    attach_session_header(&mut response, incoming_session_id);
+                    response
+                }
+                PostRequestKind::Request => {
+                    let (resp_opt, minted_sid) = handler
+                        .handle_jsonrpc_bytes(incoming_session_id.as_deref(), &body)
+                        .await;
+                    let mut response = match resp_opt {
+                        Some(resp_bytes) => (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            resp_bytes,
+                        )
+                            .into_response(),
+                        None => StatusCode::ACCEPTED.into_response(),
+                    };
+                    attach_session_header(&mut response, minted_sid.or(incoming_session_id));
+                    response
                 }
             }
-            response
         }
         _ => {
             let mut res = (

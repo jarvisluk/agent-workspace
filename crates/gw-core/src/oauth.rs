@@ -80,11 +80,13 @@ impl OAuthError {
 
     pub fn status_code(&self) -> StatusCode {
         match self {
-            Self::InvalidRequest(_) | Self::InvalidGrant(_) | Self::UnsupportedGrantType(_) => {
-                StatusCode::BAD_REQUEST
-            }
-            Self::InvalidClient(_) | Self::InvalidToken(_) => StatusCode::UNAUTHORIZED,
-            Self::AccessDenied(_) | Self::InsufficientScope(_) => StatusCode::FORBIDDEN,
+            Self::InvalidRequest(_)
+            | Self::InvalidGrant(_)
+            | Self::UnsupportedGrantType(_)
+            | Self::InvalidClient(_)
+            | Self::AccessDenied(_) => StatusCode::BAD_REQUEST,
+            Self::InvalidToken(_) => StatusCode::UNAUTHORIZED,
+            Self::InsufficientScope(_) => StatusCode::FORBIDDEN,
             Self::ServerError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -615,11 +617,11 @@ impl OAuthProvider {
             return Err(OAuthError::InvalidGrant("Invalid refresh token".into()));
         }
 
-        let recorded_resource = record
-            .resource
-            .as_deref()
-            .and_then(|r| Url::parse(r).ok())
-            .ok_or_else(|| OAuthError::InvalidGrant("Invalid resource".into()))?;
+        let recorded_resource = match record.resource.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Url::parse(raw)
+                .map_err(|_| OAuthError::InvalidGrant("Invalid resource".into()))?,
+            _ => self.resource_server_url.clone(),
+        };
 
         if !self.is_resource_allowed(&recorded_resource) {
             return Err(OAuthError::InvalidGrant("Invalid resource".into()));
@@ -695,11 +697,7 @@ struct ProtectedResourceMetadata {
 async fn protected_resource_metadata_handler(
     State(provider): State<Arc<OAuthProvider>>,
 ) -> Json<ProtectedResourceMetadata> {
-    let issuer = provider
-        .public_base_url
-        .as_str()
-        .trim_end_matches('/')
-        .to_string();
+    let issuer = provider.public_base_url.as_str().to_string();
     Json(ProtectedResourceMetadata {
         resource: provider.resource_server_url.to_string(),
         authorization_servers: vec![issuer],
@@ -720,19 +718,17 @@ struct AuthorizationServerMetadata {
     grant_types_supported: Vec<&'static str>,
     code_challenge_methods_supported: Vec<&'static str>,
     token_endpoint_auth_methods_supported: Vec<&'static str>,
+    revocation_endpoint_auth_methods_supported: Vec<&'static str>,
     scopes_supported: Vec<String>,
 }
 
 async fn authorization_server_metadata_handler(
     State(provider): State<Arc<OAuthProvider>>,
 ) -> Json<AuthorizationServerMetadata> {
-    let base = provider
-        .public_base_url
-        .as_str()
-        .trim_end_matches('/')
-        .to_string();
+    let issuer = provider.public_base_url.as_str().to_string();
+    let base = issuer.trim_end_matches('/');
     Json(AuthorizationServerMetadata {
-        issuer: base.clone(),
+        issuer: issuer.clone(),
         authorization_endpoint: format!("{base}/authorize"),
         token_endpoint: format!("{base}/token"),
         registration_endpoint: format!("{base}/register"),
@@ -740,7 +736,8 @@ async fn authorization_server_metadata_handler(
         response_types_supported: vec!["code"],
         grant_types_supported: vec!["authorization_code", "refresh_token"],
         code_challenge_methods_supported: vec!["S256"],
-        token_endpoint_auth_methods_supported: vec!["none"],
+        token_endpoint_auth_methods_supported: vec!["client_secret_post", "none"],
+        revocation_endpoint_auth_methods_supported: vec!["client_secret_post"],
         scopes_supported: provider.config.scopes.clone(),
     })
 }
@@ -973,12 +970,37 @@ async fn authorize_post_handler(
 struct TokenRequestBody {
     grant_type: Option<String>,
     client_id: Option<String>,
+    client_secret: Option<String>,
     code: Option<String>,
     code_verifier: Option<String>,
     redirect_uri: Option<String>,
     refresh_token: Option<String>,
     scope: Option<String>,
     resource: Option<String>,
+}
+
+fn extract_basic_client_credentials(headers: &HeaderMap) -> Option<(String, Option<String>)> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let bytes = raw.as_bytes();
+    if bytes.len() <= 6 || !bytes[..5].eq_ignore_ascii_case(b"basic") || bytes[5] != b' ' {
+        return None;
+    }
+    let b64 = raw[6..].trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(b64))
+        .ok()?;
+    let pair = String::from_utf8(decoded).ok()?;
+    let (id, secret) = pair.split_once(':')?;
+    if id.is_empty() {
+        return None;
+    }
+    let secret_opt = if secret.is_empty() {
+        None
+    } else {
+        Some(secret.to_string())
+    };
+    Some((id.to_string(), secret_opt))
 }
 
 fn parse_form_or_json<T>(headers: &HeaderMap, body: &[u8]) -> Result<T, OAuthError>
@@ -1009,16 +1031,41 @@ async fn token_handler(
 ) -> Result<Response, OAuthError> {
     let req: TokenRequestBody = parse_form_or_json(&headers, &body)?;
 
+    let basic_creds = extract_basic_client_credentials(&headers);
     let client_id = req
         .client_id
         .as_deref()
         .filter(|s| !s.is_empty())
+        .or_else(|| basic_creds.as_ref().map(|(id, _)| id.as_str()))
         .ok_or_else(|| OAuthError::InvalidClient("Missing client_id".into()))?;
+    let provided_secret = req
+        .client_secret
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            basic_creds
+                .as_ref()
+                .and_then(|(_, sec)| sec.as_deref())
+                .filter(|s| !s.is_empty())
+        });
 
     let client = provider
         .store
         .get_client(client_id)?
         .ok_or_else(|| OAuthError::InvalidClient("Unknown client_id".into()))?;
+
+    if let Some(expected_secret) = client.client_secret.as_deref().filter(|s| !s.is_empty()) {
+        let now_sec = now_unix_ms() / 1000;
+        if let Some(exp) = client.client_secret_expires_at {
+            if exp > 0 && exp < now_sec {
+                return Err(OAuthError::InvalidClient("Client secret has expired".into()));
+            }
+        }
+        match provided_secret {
+            Some(sec) if safe_equals(sec, expected_secret) => {}
+            _ => return Err(OAuthError::InvalidClient("Invalid client_secret".into())),
+        }
+    }
 
     let resource = match req.resource.as_deref().filter(|s| !s.is_empty()) {
         Some(raw) => Some(
@@ -1121,6 +1168,13 @@ pub async fn bearer_auth_middleware(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
+    let required_scope = provider
+        .config
+        .scopes
+        .first()
+        .map(String::as_str)
+        .unwrap_or("gemini-workspace");
+
     let token = match extract_bearer_token(req.headers()) {
         Some(t) => t,
         None => {
@@ -1129,6 +1183,7 @@ pub async fn bearer_auth_middleware(
                 StatusCode::UNAUTHORIZED,
                 "invalid_token",
                 "Missing Authorization header",
+                required_scope,
                 &metadata_url,
             );
         }
@@ -1142,23 +1197,32 @@ pub async fn bearer_auth_middleware(
                 StatusCode::UNAUTHORIZED,
                 err.error_code(),
                 &err.to_string(),
+                required_scope,
                 &metadata_url,
             );
         }
     };
 
-    let required_scope = provider
-        .config
-        .scopes
-        .first()
-        .map(String::as_str)
-        .unwrap_or("gemini-workspace");
+    if let Some(ref res) = auth_info.resource {
+        if !provider.is_resource_allowed(res) {
+            let metadata_url = provider.resource_metadata_url();
+            return bearer_challenge_response(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "Token resource does not match this server",
+                required_scope,
+                &metadata_url,
+            );
+        }
+    }
+
     if !auth_info.scopes.iter().any(|s| s == required_scope) {
         let metadata_url = provider.resource_metadata_url();
         return bearer_challenge_response(
             StatusCode::FORBIDDEN,
             "insufficient_scope",
             "Insufficient scope",
+            required_scope,
             &metadata_url,
         );
     }
@@ -1172,10 +1236,11 @@ fn bearer_challenge_response(
     status: StatusCode,
     error: &'static str,
     description: &str,
+    scope: &str,
     metadata_url: &str,
 ) -> Response {
     let header_val = format!(
-        r#"Bearer error="{error}", error_description="{description}", resource_metadata="{metadata_url}""#
+        r#"Bearer error="{error}", error_description="{description}", scope="{scope}", resource_metadata="{metadata_url}""#
     );
     let mut resp = (
         status,
@@ -1270,7 +1335,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let prm: serde_json::Value = serde_json::from_str(&read_body_string(resp).await).unwrap();
         assert_eq!(prm["resource"], "http://127.0.0.1:7676/mcp");
-        assert_eq!(prm["authorization_servers"][0], "http://127.0.0.1:7676");
+        assert_eq!(prm["authorization_servers"][0], "http://127.0.0.1:7676/");
 
         // 2. Well-known authorization server metadata
         let resp = app
@@ -1285,8 +1350,17 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let asm: serde_json::Value = serde_json::from_str(&read_body_string(resp).await).unwrap();
+        assert_eq!(asm["issuer"], "http://127.0.0.1:7676/");
         assert_eq!(asm["token_endpoint"], "http://127.0.0.1:7676/token");
         assert_eq!(asm["code_challenge_methods_supported"][0], "S256");
+        assert_eq!(
+            asm["token_endpoint_auth_methods_supported"],
+            serde_json::json!(["client_secret_post", "none"])
+        );
+        assert_eq!(
+            asm["revocation_endpoint_auth_methods_supported"],
+            serde_json::json!(["client_secret_post"])
+        );
 
         // 3. Dynamic Client Registration (DCR)
         let dcr_body = serde_json::json!({
@@ -1309,6 +1383,12 @@ mod tests {
         let client: OAuthClientInformation =
             serde_json::from_str(&read_body_string(resp).await).unwrap();
         assert!(client.client_id.starts_with("gemini-workspace-"));
+        let client_secret = client
+            .client_secret
+            .clone()
+            .expect("default DCR client must receive client_secret");
+        assert_eq!(client_secret.len(), 64);
+        assert_eq!(client.client_secret_expires_at, Some(0));
 
         // 4. GET /authorize renders dark HTML consent form
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -1390,6 +1470,7 @@ mod tests {
         let bad_token_form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", "authorization_code")
             .append_pair("client_id", &client.client_id)
+            .append_pair("client_secret", &client_secret)
             .append_pair("code", &code)
             .append_pair("code_verifier", "wrong-verifier")
             .append_pair("redirect_uri", redirect_uri)
@@ -1409,10 +1490,35 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // 8. POST /token with valid PKCE verifier -> 200 tokens
+        // 7b. POST /token with wrong client_secret -> 400 invalid_client
+        let bad_secret_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("client_id", &client.client_id)
+            .append_pair("client_secret", "wrong-secret")
+            .append_pair("code", &code)
+            .append_pair("code_verifier", verifier)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("resource", resource)
+            .finish();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(bad_secret_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 8. POST /token with valid PKCE verifier + client_secret -> 200 tokens
         let token_form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", "authorization_code")
             .append_pair("client_id", &client.client_id)
+            .append_pair("client_secret", &client_secret)
             .append_pair("code", &code)
             .append_pair("code_verifier", verifier)
             .append_pair("redirect_uri", redirect_uri)
@@ -1454,6 +1560,7 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(www_auth.contains("/.well-known/oauth-protected-resource/mcp"));
+        assert!(www_auth.contains(r#"scope="gemini-workspace""#));
 
         // 10. Bearer middleware accepts valid access token
         let resp = app
@@ -1476,6 +1583,7 @@ mod tests {
         let refresh_form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("grant_type", "refresh_token")
             .append_pair("client_id", &client.client_id)
+            .append_pair("client_secret", &client_secret)
             .append_pair("refresh_token", &tokens.refresh_token)
             .finish();
         let resp = app
@@ -1544,5 +1652,150 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn oauth_basic_auth_and_public_client_and_refresh_fallback() {
+        use crate::db::{now_unix_secs, ClientRegistrationRequest, PersistedRefreshTokenRecord};
+
+        let provider = test_provider();
+        let app = oauth_router(provider.clone());
+        let allowed_hosts = default_allowed_redirect_hosts();
+
+        // 1. Confidential client with Authorization: Basic on refresh_token (even when stored resource is None)
+        let confidential = provider
+            .store
+            .register_client(
+                ClientRegistrationRequest {
+                    redirect_uris: vec!["https://gemini.google.com/oauth/callback".to_string()],
+                    client_name: Some("OpenAuth Confidential".to_string()),
+                    token_endpoint_auth_method: Some("client_secret_post".to_string()),
+                    grant_types: None,
+                    response_types: None,
+                    scope: None,
+                    client_uri: None,
+                    logo_uri: None,
+                    software_id: None,
+                    software_version: None,
+                },
+                &allowed_hosts,
+            )
+            .unwrap();
+        let secret = confidential.client_secret.clone().unwrap();
+        let raw_refresh = "legacy-refresh-token-without-resource";
+        provider
+            .store
+            .save_refresh_token(
+                &hash_token(raw_refresh),
+                &PersistedRefreshTokenRecord {
+                    client_id: confidential.client_id.clone(),
+                    scopes: vec!["gemini-workspace".to_string()],
+                    expires_at: now_unix_secs() + 3600,
+                    resource: None,
+                },
+            )
+            .unwrap();
+
+        // Missing client_secret -> 400 invalid_client
+        let no_secret_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("client_id", &confidential.client_id)
+            .append_pair("refresh_token", raw_refresh)
+            .finish();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(no_secret_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // HTTP Basic auth -> 200 OK and falls back to resource_server_url
+        let basic_creds = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", confidential.client_id, secret));
+        let basic_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("refresh_token", raw_refresh)
+            .finish();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::AUTHORIZATION, format!("Basic {basic_creds}"))
+                    .body(Body::from(basic_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let refreshed: OAuthTokenResponse =
+            serde_json::from_str(&read_body_string(resp).await).unwrap();
+        let verified = provider
+            .verify_access_token(&refreshed.access_token)
+            .expect("refreshed token must be valid");
+        assert_eq!(
+            verified.resource.as_ref().map(Url::as_str),
+            Some("http://127.0.0.1:7676/mcp")
+        );
+
+        // 2. Public client (token_endpoint_auth_method = "none") gets no client_secret and refreshes without one
+        let public = provider
+            .store
+            .register_client(
+                ClientRegistrationRequest {
+                    redirect_uris: vec!["https://gemini.google.com/oauth/callback".to_string()],
+                    client_name: Some("Public PKCE Client".to_string()),
+                    token_endpoint_auth_method: Some("none".to_string()),
+                    grant_types: None,
+                    response_types: None,
+                    scope: None,
+                    client_uri: None,
+                    logo_uri: None,
+                    software_id: None,
+                    software_version: None,
+                },
+                &allowed_hosts,
+            )
+            .unwrap();
+        assert!(public.client_secret.is_none());
+        let pub_refresh = "public-client-refresh-token";
+        provider
+            .store
+            .save_refresh_token(
+                &hash_token(pub_refresh),
+                &PersistedRefreshTokenRecord {
+                    client_id: public.client_id.clone(),
+                    scopes: vec!["gemini-workspace".to_string()],
+                    expires_at: now_unix_secs() + 3600,
+                    resource: Some("http://127.0.0.1:7676/mcp".to_string()),
+                },
+            )
+            .unwrap();
+        let pub_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("client_id", &public.client_id)
+            .append_pair("refresh_token", pub_refresh)
+            .finish();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(pub_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

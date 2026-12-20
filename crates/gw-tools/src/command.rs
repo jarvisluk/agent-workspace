@@ -22,11 +22,13 @@ use crate::path_utils::{path_to_file_uri, resolve_cwd, resolve_under_cwd};
 pub const DEFAULT_HOLD_MS: u64 = 45_000;
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 10_240;
 pub const TAIL_PREVIEW_BYTES: usize = 1_000;
-pub const MAX_IN_MEMORY_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IN_MEMORY_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const DRAIN_TIMEOUT_AFTER_EXIT: Duration = Duration::from_secs(2);
 const COMPLETED_TASK_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_COMPLETED_TASKS_PER_SESSION: usize = 32;
-const SESSION_IDLE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+pub const DEFAULT_SESSION_IDLE_TTL_MS: u64 = 30 * 60 * 1_000;
+#[cfg(test)]
+const SESSION_IDLE_TTL: Duration = Duration::from_millis(DEFAULT_SESSION_IDLE_TTL_MS);
 const MAX_SESSIONS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,17 +230,33 @@ pub struct CommandManager {
     state_root: PathBuf,
     default_workspace: PathBuf,
     hold_ms: u64,
+    session_idle_ttl: Duration,
     sessions: Mutex<HashMap<String, Arc<SessionEntry>>>,
 }
 
 impl CommandManager {
     pub fn new(state_root: PathBuf, default_workspace: PathBuf, hold_ms: u64) -> Self {
+        Self::with_session_ttl(
+            state_root,
+            default_workspace,
+            hold_ms,
+            Duration::from_millis(DEFAULT_SESSION_IDLE_TTL_MS),
+        )
+    }
+
+    pub fn with_session_ttl(
+        state_root: PathBuf,
+        default_workspace: PathBuf,
+        hold_ms: u64,
+        session_idle_ttl: Duration,
+    ) -> Self {
         let _ = fs::create_dir_all(&state_root);
         let _ = fs::create_dir_all(&default_workspace);
         Self {
             state_root,
             default_workspace,
             hold_ms,
+            session_idle_ttl,
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -249,13 +267,21 @@ impl CommandManager {
 
     pub fn active_session_count(&self) -> usize {
         let mut guard = self.sessions.lock().unwrap();
-        Self::evict_idle_sessions_locked(&mut guard, None);
+        Self::evict_idle_sessions_locked(&mut guard, None, self.session_idle_ttl);
         guard.len()
+    }
+
+    pub fn evict_idle_sessions(&self) -> usize {
+        let mut guard = self.sessions.lock().unwrap();
+        let before = guard.len();
+        Self::evict_idle_sessions_locked(&mut guard, None, self.session_idle_ttl);
+        before.saturating_sub(guard.len())
     }
 
     fn evict_idle_sessions_locked(
         sessions: &mut HashMap<String, Arc<SessionEntry>>,
         current_key: Option<&str>,
+        session_idle_ttl: Duration,
     ) {
         let now = Instant::now();
         let mut idle_candidates: Vec<(String, Instant)> = Vec::new();
@@ -270,7 +296,7 @@ impl CommandManager {
         }
         let mut survivors: Vec<(String, Instant)> = Vec::new();
         for (key, last_used) in idle_candidates {
-            if now.duration_since(last_used) > SESSION_IDLE_TTL {
+            if now.duration_since(last_used) > session_idle_ttl {
                 sessions.remove(&key);
             } else {
                 survivors.push((key, last_used));
@@ -292,7 +318,7 @@ impl CommandManager {
             .or_insert_with(|| Arc::new(SessionEntry::new()))
             .clone();
         entry.touch();
-        Self::evict_idle_sessions_locked(&mut guard, Some(mcp_session_id));
+        Self::evict_idle_sessions_locked(&mut guard, Some(mcp_session_id), self.session_idle_ttl);
         entry
     }
 

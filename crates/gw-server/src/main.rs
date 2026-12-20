@@ -104,6 +104,7 @@ fn build_mcp_config(cfg: &ServerConfig) -> McpServerConfig {
         state_root: cfg.state_dir.clone(),
         default_workspace: cfg.agy.workspace.clone(),
         hold_ms: cfg.agy.hold_ms,
+        session_idle_ttl_ms: cfg.agy.session_idle_ttl_ms,
         skills: SkillsDiscoveryConfig {
             enabled: cfg.skills.enabled,
             paths: cfg.skills.paths.clone(),
@@ -157,7 +158,35 @@ async fn run_serve() -> Result<()> {
 
     let app = oauth_router(oauth_provider.clone())
         .merge(healthz_router(mcp_handler.clone()))
-        .merge(protected_mcp);
+        .merge(protected_mcp)
+        .layer(middleware::from_fn(http_logging_middleware));
+
+    // Background 5-minute GC matching Node.js agy-bridge & expired OAuth token cleanup.
+    let gc_handler = mcp_handler.clone();
+    let gc_oauth = oauth_provider.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let evicted_sessions = gc_handler.evict_idle_sessions();
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let evicted_tokens = gc_oauth
+                .store()
+                .delete_expired_tokens_batched(now_secs, 256)
+                .unwrap_or(0);
+            if evicted_sessions > 0 || evicted_tokens > 0 {
+                info!(
+                    evicted_sessions,
+                    evicted_tokens,
+                    "periodic GC cleaned idle sessions / expired OAuth tokens"
+                );
+            }
+        }
+    });
 
     let bind_addr = format!("{}:{}", cfg.host, cfg.listen_port);
     let addr: SocketAddr = bind_addr
@@ -248,6 +277,57 @@ fn run_doctor() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn http_logging_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let accept = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_string();
+    let user_agent = req
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_string();
+    let started = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    if path == "/healthz" && status == 200 {
+        return resp;
+    }
+
+    if status >= 400 {
+        warn!(
+            %method,
+            %path,
+            status,
+            duration_ms,
+            %accept,
+            %user_agent,
+            "http_request"
+        );
+    } else {
+        info!(
+            %method,
+            %path,
+            status,
+            duration_ms,
+            %accept,
+            %user_agent,
+            "http_request"
+        );
+    }
+    resp
 }
 
 async fn shutdown_signal() {

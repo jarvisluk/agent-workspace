@@ -824,3 +824,129 @@ async fn run_command_does_not_hang_on_grandchild_holding_pipes() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn http_mcp_post_supports_sse_and_preserves_200_on_output_containing_minus_32700() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = McpServerConfig {
+        name: "gemini-workspace-http-sse".to_string(),
+        state_root: tmp.path().join("state"),
+        default_workspace: tmp.path().to_path_buf(),
+        hold_ms: 1_000,
+        skills: SkillsDiscoveryConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let handler = Arc::new(McpHandler::new(cfg));
+    let app = http_router(handler);
+
+    // 1. POST /mcp initialize with Accept: application/json, text/event-stream -> SSE response
+    let init_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26" }
+    }))
+    .unwrap();
+    let init_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(Body::from(init_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let ct = init_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/event-stream"), "got content-type: {ct}");
+    let session_id = init_resp
+        .headers()
+        .get(MCP_SESSION_HEADER)
+        .expect("Mcp-Session-Id header must be present on SSE initialize")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let init_text = String::from_utf8(
+        axum::body::to_bytes(init_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(init_text.contains("event: message"), "body: {init_text}");
+    let data_line = init_text
+        .lines()
+        .find(|l| l.starts_with("data:"))
+        .expect("SSE data line");
+    let parsed_init: Value =
+        serde_json::from_str(data_line.trim_start_matches("data:").trim()).unwrap();
+    assert_eq!(parsed_init["id"], 1);
+    assert!(parsed_init["result"]["serverInfo"]["name"].is_string());
+
+    // 2. POST /mcp tools/call outputting "-32700" -> 200 OK over SSE (not 400!)
+    let call_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "run_command",
+            "arguments": {
+                "CommandLine": "echo err:-32700-ok",
+                "toolSummary": "Echo -32700 test",
+                "WaitMsBeforeAsync": 5000
+            }
+        }
+    }))
+    .unwrap();
+    let call_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header(MCP_SESSION_HEADER, &session_id)
+                .body(Body::from(call_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(call_resp.status(), StatusCode::OK);
+    let call_ct = call_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(call_ct.starts_with("text/event-stream"), "got: {call_ct}");
+    let call_text = String::from_utf8(
+        axum::body::to_bytes(call_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let call_data = call_text
+        .lines()
+        .find(|l| l.starts_with("data:"))
+        .expect("SSE data line for tools/call");
+    let parsed_call: Value =
+        serde_json::from_str(call_data.trim_start_matches("data:").trim()).unwrap();
+    assert!(parsed_call["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("err:-32700-ok"));
+}

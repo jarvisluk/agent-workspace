@@ -97,6 +97,10 @@ pub struct ClientRegistrationRequest {
 pub struct OAuthClientInformation {
     pub client_id: String,
     pub client_id_issued_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_expires_at: Option<i64>,
     pub redirect_uris: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
@@ -342,14 +346,23 @@ impl SqliteOAuthStore {
         }
 
         let now = now_unix_secs();
+        let auth_method = req
+            .token_endpoint_auth_method
+            .unwrap_or_else(|| "client_secret_post".to_string());
+        let (client_secret, client_secret_expires_at) = if auth_method != "none" {
+            let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            (Some(secret), Some(0))
+        } else {
+            (None, None)
+        };
         let registered = OAuthClientInformation {
             client_id: format!("gemini-workspace-{}", Uuid::new_v4()),
             client_id_issued_at: now,
+            client_secret,
+            client_secret_expires_at,
             redirect_uris: req.redirect_uris,
             client_name: req.client_name,
-            token_endpoint_auth_method: req
-                .token_endpoint_auth_method
-                .unwrap_or_else(|| "none".to_string()),
+            token_endpoint_auth_method: auth_method,
             grant_types: req.grant_types.unwrap_or_else(|| {
                 vec![
                     "authorization_code".to_string(),
