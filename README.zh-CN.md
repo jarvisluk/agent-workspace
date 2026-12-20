@@ -1,6 +1,6 @@
 # agent-workspace
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT-NC (禁止商用)](https://img.shields.io/badge/License-MIT--NC%20(Non--Commercial)-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/Protocol-MCP%202025--03--26-purple.svg)](https://modelcontextprotocol.io/)
 [![OAuth 2.1](https://img.shields.io/badge/Auth-OAuth%202.1%20%2B%20PKCE%20S256-green.svg)](https://oauth.net/2.1/)
@@ -247,4 +247,4 @@ cargo run --release -p gw-tools --example bench_hotpaths
 
 ## 许可证
 
-[MIT](LICENSE)
+[MIT-NC（禁止商用）](LICENSE)
