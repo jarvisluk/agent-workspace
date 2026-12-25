@@ -8,6 +8,7 @@ struct CLIOptions {
     var bundleID: String = TCCHelper.defaultBundleID
     var permission: PermissionID = .screenRecording
     var resetOnly: Bool = false
+    var probeJSON: Bool = false
     var dryRun: Bool = false
     var snapshotPath: String? = nil
 
@@ -36,6 +37,8 @@ struct CLIOptions {
                 }
             case "--reset":
                 opts.resetOnly = true
+            case "--probe-json":
+                opts.probeJSON = true
             case "--dry-run":
                 opts.dryRun = true
             case "--snapshot":
@@ -54,6 +57,20 @@ struct CLIOptions {
 }
 
 let opts = CLIOptions.parse(Array(CommandLine.arguments.dropFirst()))
+
+if opts.probeJSON {
+    var payload: [String: String] = [:]
+    for perm in PermissionID.allCases {
+        payload[perm.rawValue] = TCCHelper.checkStatus(for: perm).rawValue
+    }
+    if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+       let json = String(data: data, encoding: .utf8)
+    {
+        print(json)
+        exit(0)
+    }
+    exit(1)
+}
 
 if opts.resetOnly {
     let services = PermissionID.allCases.flatMap(\.tccServices)

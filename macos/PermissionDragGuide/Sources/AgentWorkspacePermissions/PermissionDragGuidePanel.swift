@@ -148,6 +148,141 @@ enum TCCHelper {
         }
     }
 
+    /// Probes live TCC grants in a fresh subprocess so macOS per-process caches
+    /// (Screen Recording & Full Disk Access) reflect drag-to-grant changes immediately.
+    static func probeStatusesFresh(targetURL: URL) -> [PermissionID: PermissionGrantStatus] {
+        if let parsed = probeViaTargetBinary(targetURL) {
+            return parsed
+        }
+        if let parsed = probeViaSelfSubprocess() {
+            return parsed
+        }
+        var fallback: [PermissionID: PermissionGrantStatus] = [:]
+        for perm in PermissionID.allCases {
+            fallback[perm] = checkStatus(for: perm)
+        }
+        return fallback
+    }
+
+    private static func probeViaTargetBinary(_ targetURL: URL) -> [PermissionID: PermissionGrantStatus]? {
+        guard FileManager.default.isExecutableFile(atPath: targetURL.path),
+              targetURL.path != Bundle.main.executablePath
+        else { return nil }
+
+        let proc = Process()
+        proc.executableURL = targetURL
+        proc.arguments = ["permissions", "status"]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return nil }
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            guard let text = String(data: data, encoding: .utf8) else { return nil }
+            return parseCLIStatusOutput(text)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func parseCLIStatusOutput(_ text: String) -> [PermissionID: PermissionGrantStatus]? {
+        var result: [PermissionID: PermissionGrantStatus] = [:]
+        let mapping: [(String, PermissionID)] = [
+            ("Screen Recording", .screenRecording),
+            ("Accessibility", .accessibility),
+            ("Full Disk Access", .fullDiskAccess),
+            ("Files and Folders", .filesAndFolders),
+        ]
+        for line in text.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("- ") else { continue }
+            for (label, id) in mapping {
+                guard trimmed.contains(label) else { continue }
+                let lower = trimmed.lowercased()
+                if lower.contains(" granted") {
+                    result[id] = .granted
+                } else if lower.contains(" denied") {
+                    result[id] = .denied
+                } else if lower.contains(" not_determined") || lower.contains(" not set") {
+                    result[id] = .notDetermined
+                }
+            }
+        }
+        return result.count == PermissionID.allCases.count ? result : nil
+    }
+
+    private static func probeViaSelfSubprocess() -> [PermissionID: PermissionGrantStatus]? {
+        guard let execURL = Bundle.main.executableURL else { return nil }
+        let proc = Process()
+        proc.executableURL = execURL
+        proc.arguments = ["--probe-json"]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return nil }
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: String] else {
+                return nil
+            }
+            var result: [PermissionID: PermissionGrantStatus] = [:]
+            for perm in PermissionID.allCases {
+                if let val = raw[perm.rawValue], let status = PermissionGrantStatus(rawValue: val) {
+                    result[perm] = status
+                }
+            }
+            return result.count == PermissionID.allCases.count ? result : nil
+        } catch {
+            return nil
+        }
+    }
+
+    /// Restarts the background LaunchAgent so newly granted FDA / Screen Recording
+    /// permissions take effect in the running MCP server process.
+    static func restartBackgroundService() -> (ok: Bool, message: String) {
+        let uid = getuid()
+        let labels = ["dev.gemini-workspace.server", "dev.agent-workspace-mcp.server"]
+        for label in labels {
+            let target = "gui/\(uid)/\(label)"
+            let check = Process()
+            check.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            check.arguments = ["print", target]
+            check.standardOutput = FileHandle.nullDevice
+            check.standardError = FileHandle.nullDevice
+            do {
+                try check.run()
+                check.waitUntilExit()
+                guard check.terminationStatus == 0 else { continue }
+            } catch {
+                continue
+            }
+
+            let kick = Process()
+            kick.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            kick.arguments = ["kickstart", "-k", target]
+            let errPipe = Pipe()
+            kick.standardOutput = FileHandle.nullDevice
+            kick.standardError = errPipe
+            do {
+                try kick.run()
+                kick.waitUntilExit()
+                if kick.terminationStatus == 0 {
+                    return (true, "Restarted \(label). New permissions are now active.")
+                }
+                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(kick.terminationStatus)"
+                return (false, "Failed to restart \(label): \(errText)")
+            } catch {
+                return (false, "Failed to invoke launchctl: \(error.localizedDescription)")
+            }
+        }
+        return (false, "No loaded LaunchAgent found. Restart agent-workspace-mcp manually to apply.")
+    }
+
     static func openSettings(for id: PermissionID) {
         guard let url = URL(string: id.privacyURI) else { return }
         NSWorkspace.shared.open(url)
@@ -331,9 +466,18 @@ final class GuideViewModel: ObservableObject {
     @Published var dockSide: DockSide = .floating
     @Published var signatureChanged: Bool
     @Published var feedback: String = ""
+    @Published var needsServiceRestart: Bool = false
+    @Published var isRestartingService: Bool = false
+    @Published var serviceRestarted: Bool = false
 
     let targetURL: URL
     let bundleID: String
+    private var isProbing = false
+    private let probeQueue = DispatchQueue(label: "dev.agent-workspace-mcp.tcc-probe", qos: .userInitiated)
+
+    var allGranted: Bool {
+        !statuses.isEmpty && PermissionID.allCases.allSatisfy { statuses[$0] == .granted }
+    }
 
     init(targetURL: URL, bundleID: String, initialPermission: PermissionID) {
         self.targetURL = targetURL
@@ -344,11 +488,45 @@ final class GuideViewModel: ObservableObject {
     }
 
     func refreshStatuses() {
-        var next: [PermissionID: PermissionGrantStatus] = [:]
-        for perm in PermissionID.allCases {
-            next[perm] = TCCHelper.checkStatus(for: perm)
+        guard !isProbing else { return }
+        isProbing = true
+        let target = targetURL
+        probeQueue.async { [weak self] in
+            let next = TCCHelper.probeStatusesFresh(targetURL: target)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isProbing = false
+                let prev = self.statuses
+                self.statuses = next
+                if !prev.isEmpty {
+                    let newlyGranted = PermissionID.allCases.contains {
+                        prev[$0] != .granted && next[$0] == .granted
+                    }
+                    if newlyGranted {
+                        self.needsServiceRestart = true
+                        self.serviceRestarted = false
+                    }
+                }
+            }
         }
-        statuses = next
+    }
+
+    func restartService() {
+        guard !isRestartingService else { return }
+        isRestartingService = true
+        feedback = "Restarting background service..."
+        probeQueue.async { [weak self] in
+            let result = TCCHelper.restartBackgroundService()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isRestartingService = false
+                self.feedback = result.message
+                if result.ok {
+                    self.needsServiceRestart = false
+                    self.serviceRestarted = true
+                }
+            }
+        }
     }
 
     func selectAndOpen(_ perm: PermissionID) {
@@ -487,6 +665,34 @@ struct PermissionDragGuideView: View {
                 }
             }
 
+            if model.needsServiceRestart || (model.allGranted && !model.serviceRestarted) {
+                HStack(spacing: 8) {
+                    Image(systemName: model.allGranted ? "checkmark.seal.fill" : "arrow.clockwise.circle.fill")
+                        .foregroundStyle(model.allGranted ? .green : .blue)
+                    Text(
+                        model.allGranted
+                            ? "All permissions granted. Restart the background service to apply."
+                            : "New permission granted. Restart the background service to apply."
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(model.isRestartingService ? "Restarting…" : "Restart") {
+                        model.restartService()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.isRestartingService)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    (model.allGranted ? Color.green : Color.blue).opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+            }
+
             if !model.feedback.isEmpty {
                 Text(model.feedback)
                     .font(.system(size: 10))
@@ -549,8 +755,8 @@ final class PermissionDragGuideController {
             NSApp.terminate(nil)
         }
         let hosting = NSHostingController(rootView: view)
-        hosting.sizingOptions = []
-        let size = NSSize(width: 344, height: 360)
+        hosting.sizingOptions = [.intrinsicContentSize]
+        let size = NSSize(width: 344, height: 420)
         hosting.view.frame = NSRect(origin: .zero, size: size)
 
         let p = FloatingGuidePanel(
