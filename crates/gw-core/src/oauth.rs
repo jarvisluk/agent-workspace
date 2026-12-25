@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -665,24 +665,75 @@ impl OAuthProvider {
 /// - `POST /token`
 /// - `POST /revoke`
 pub fn oauth_router(provider: Arc<OAuthProvider>) -> Router {
-    Router::new()
+    let cors_routes = Router::new()
         .route(
             "/.well-known/oauth-protected-resource",
-            get(protected_resource_metadata_handler),
+            get(protected_resource_metadata_handler).options(cors_preflight_handler),
         )
         .route(
             "/.well-known/oauth-protected-resource/mcp",
-            get(protected_resource_metadata_handler),
+            get(protected_resource_metadata_handler).options(cors_preflight_handler),
         )
         .route(
             "/.well-known/oauth-authorization-server",
-            get(authorization_server_metadata_handler),
+            get(authorization_server_metadata_handler).options(cors_preflight_handler),
         )
-        .route("/register", post(register_handler))
-        .route("/authorize", get(authorize_get_handler).post(authorize_post_handler))
-        .route("/token", post(token_handler))
-        .route("/revoke", post(revoke_handler))
+        .route(
+            "/register",
+            post(register_handler).options(cors_preflight_handler),
+        )
+        .route("/token", post(token_handler).options(cors_preflight_handler))
+        .route(
+            "/revoke",
+            post(revoke_handler).options(cors_preflight_handler),
+        )
+        .layer(axum::middleware::from_fn(oauth_cors_middleware));
+
+    Router::new()
+        .merge(cors_routes)
+        .route(
+            "/authorize",
+            get(authorize_get_handler).post(authorize_post_handler),
+        )
         .with_state(provider)
+}
+
+async fn cors_preflight_handler() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+async fn oauth_cors_middleware(req: Request<Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type, Accept, MCP-Protocol-Version"),
+    );
+    resp
+}
+
+fn with_no_store(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+fn redirect_found(location: &str) -> Result<Response, OAuthError> {
+    let val = HeaderValue::from_str(location)
+        .map_err(|_| OAuthError::InvalidRequest("Invalid redirect_uri".into()))?;
+    let mut resp = StatusCode::FOUND.into_response();
+    resp.headers_mut().insert(header::LOCATION, val);
+    Ok(with_no_store(resp))
 }
 
 #[derive(Serialize)]
@@ -736,8 +787,15 @@ async fn authorization_server_metadata_handler(
         response_types_supported: vec!["code"],
         grant_types_supported: vec!["authorization_code", "refresh_token"],
         code_challenge_methods_supported: vec!["S256"],
-        token_endpoint_auth_methods_supported: vec!["client_secret_post", "none"],
-        revocation_endpoint_auth_methods_supported: vec!["client_secret_post"],
+        token_endpoint_auth_methods_supported: vec![
+            "client_secret_post",
+            "client_secret_basic",
+            "none",
+        ],
+        revocation_endpoint_auth_methods_supported: vec![
+            "client_secret_post",
+            "client_secret_basic",
+        ],
         scopes_supported: provider.config.scopes.clone(),
     })
 }
@@ -745,9 +803,16 @@ async fn authorization_server_metadata_handler(
 async fn register_handler(
     State(provider): State<Arc<OAuthProvider>>,
     Json(req): Json<ClientRegistrationRequest>,
-) -> Result<(StatusCode, Json<OAuthClientInformation>), OAuthError> {
+) -> Result<Response, OAuthError> {
     let client = provider.register_client(req)?;
-    Ok((StatusCode::CREATED, Json(client)))
+    tracing::info!(
+        client_id = %client.client_id,
+        auth_method = %client.token_endpoint_auth_method,
+        "oauth client registered"
+    );
+    Ok(with_no_store(
+        (StatusCode::CREATED, Json(client)).into_response(),
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -772,64 +837,160 @@ struct ValidatedAuthorize {
     resource: Url,
 }
 
+enum AuthorizeValidationError {
+    Direct(OAuthError),
+    Redirect {
+        redirect_uri: String,
+        state: Option<String>,
+        error: OAuthError,
+    },
+}
+
+impl AuthorizeValidationError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Direct(err) => with_no_store(err.into_response()),
+            Self::Redirect {
+                redirect_uri,
+                state,
+                error,
+            } => match Url::parse(&redirect_uri) {
+                Ok(mut url) => {
+                    {
+                        let mut pairs = url.query_pairs_mut();
+                        pairs.append_pair("error", error.error_code());
+                        pairs.append_pair("error_description", &error.to_string());
+                        if let Some(ref s) = state {
+                            pairs.append_pair("state", s);
+                        }
+                    }
+                    redirect_found(url.as_str()).unwrap_or_else(|e| with_no_store(e.into_response()))
+                }
+                Err(_) => with_no_store(error.into_response()),
+            },
+        }
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "::1"
+    )
+}
+
+/// Match `redirect_uri` against a registered URI, allowing RFC 8252 §7.3 dynamic ports
+/// for `http://` loopback URIs (`localhost`, `127.0.0.1`, `[::1]`).
+fn redirect_uri_matches(registered: &str, requested: &str) -> bool {
+    if registered == requested {
+        return true;
+    }
+    let (Ok(reg), Ok(req)) = (Url::parse(registered), Url::parse(requested)) else {
+        return false;
+    };
+    if reg.scheme() != "http" || req.scheme() != "http" {
+        return false;
+    }
+    let (Some(reg_host), Some(req_host)) = (reg.host_str(), req.host_str()) else {
+        return false;
+    };
+    if !is_loopback_host(reg_host) || !reg_host.eq_ignore_ascii_case(req_host) {
+        return false;
+    }
+    reg.path() == req.path() && reg.query() == req.query()
+}
+
 fn validate_authorize_params(
     provider: &OAuthProvider,
     params: &AuthorizeParams,
-) -> Result<ValidatedAuthorize, OAuthError> {
-    if params.response_type.as_deref() != Some("code") {
-        return Err(OAuthError::InvalidRequest(
-            "response_type must be \"code\"".into(),
-        ));
-    }
-
+) -> Result<ValidatedAuthorize, AuthorizeValidationError> {
+    // Phase 1: Validate client_id and redirect_uri (errors must NOT redirect).
     let client_id = params
         .client_id
         .as_deref()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| OAuthError::InvalidRequest("Missing client_id".into()))?;
+        .ok_or_else(|| {
+            AuthorizeValidationError::Direct(OAuthError::InvalidRequest("Missing client_id".into()))
+        })?;
 
     let client = provider
         .store
-        .get_client(client_id)?
-        .ok_or_else(|| OAuthError::InvalidClient("Unknown client_id".into()))?;
+        .get_client(client_id)
+        .map_err(|e| AuthorizeValidationError::Direct(OAuthError::from(e)))?
+        .ok_or_else(|| {
+            AuthorizeValidationError::Direct(OAuthError::InvalidClient("Unknown client_id".into()))
+        })?;
 
-    let redirect_uri = params
-        .redirect_uri
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| OAuthError::InvalidRequest("Missing redirect_uri".into()))?;
+    let redirect_uri = match params.redirect_uri.as_deref().filter(|s| !s.is_empty()) {
+        Some(req_uri) => {
+            if !client
+                .redirect_uris
+                .iter()
+                .any(|u| redirect_uri_matches(u, req_uri))
+            {
+                return Err(AuthorizeValidationError::Direct(
+                    OAuthError::InvalidRequest(
+                        "redirect_uri is not registered for this client".into(),
+                    ),
+                ));
+            }
+            req_uri.to_string()
+        }
+        None if client.redirect_uris.len() == 1 => client.redirect_uris[0].clone(),
+        None => {
+            return Err(AuthorizeValidationError::Direct(
+                OAuthError::InvalidRequest("Missing redirect_uri".into()),
+            ));
+        }
+    };
 
-    if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
-        return Err(OAuthError::InvalidRequest(
-            "redirect_uri is not registered for this client".into(),
-        ));
+    // Phase 2: redirect_uri is now trusted; errors redirect back with ?error=...&state=...
+    let redirect_err = |error: OAuthError| AuthorizeValidationError::Redirect {
+        redirect_uri: redirect_uri.clone(),
+        state: params.state.clone(),
+        error,
+    };
+
+    if params.response_type.as_deref() != Some("code") {
+        return Err(redirect_err(OAuthError::InvalidRequest(
+            "response_type must be \"code\"".into(),
+        )));
     }
 
     let code_challenge = params
         .code_challenge
         .as_deref()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| OAuthError::InvalidRequest("Missing code_challenge".into()))?;
+        .ok_or_else(|| {
+            redirect_err(OAuthError::InvalidRequest("Missing code_challenge".into()))
+        })?;
 
     if params.code_challenge_method.as_deref() != Some("S256") {
-        return Err(OAuthError::InvalidRequest(
+        return Err(redirect_err(OAuthError::InvalidRequest(
             "code_challenge_method must be \"S256\"".into(),
-        ));
+        )));
     }
 
     let resource_raw = params
         .resource
         .as_deref()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| OAuthError::InvalidRequest("Invalid or missing OAuth resource".into()))?;
+        .ok_or_else(|| {
+            redirect_err(OAuthError::InvalidRequest(
+                "Invalid or missing OAuth resource".into(),
+            ))
+        })?;
 
-    let resource = Url::parse(resource_raw)
-        .map_err(|_| OAuthError::InvalidRequest("Invalid or missing OAuth resource".into()))?;
+    let resource = Url::parse(resource_raw).map_err(|_| {
+        redirect_err(OAuthError::InvalidRequest(
+            "Invalid or missing OAuth resource".into(),
+        ))
+    })?;
 
     if !provider.is_resource_allowed(&resource) {
-        return Err(OAuthError::InvalidRequest(
+        return Err(redirect_err(OAuthError::InvalidRequest(
             "Invalid or missing OAuth resource".into(),
-        ));
+        )));
     }
 
     let scopes = match params.scope.as_deref() {
@@ -837,9 +998,9 @@ fn validate_authorize_params(
             let parsed: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
             let canonical = canonical_scopes(&parsed);
             if !canonical.iter().all(|s| provider.config.scopes.contains(s)) {
-                return Err(OAuthError::InvalidRequest(
+                return Err(redirect_err(OAuthError::InvalidRequest(
                     "Requested scope is not supported".into(),
-                ));
+                )));
             }
             canonical
         }
@@ -848,7 +1009,7 @@ fn validate_authorize_params(
 
     Ok(ValidatedAuthorize {
         client,
-        redirect_uri: redirect_uri.to_string(),
+        redirect_uri,
         code_challenge: code_challenge.to_string(),
         scopes,
         state: params.state.clone(),
@@ -887,10 +1048,13 @@ fn build_consent_html(validated: &ValidatedAuthorize, error: Option<&str>) -> St
 async fn authorize_get_handler(
     State(provider): State<Arc<OAuthProvider>>,
     Query(params): Query<AuthorizeParams>,
-) -> Result<Response, OAuthError> {
-    let validated = validate_authorize_params(&provider, &params)?;
+) -> Response {
+    let validated = match validate_authorize_params(&provider, &params) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
     let html = build_consent_html(&validated, None);
-    Ok((StatusCode::OK, Html(html)).into_response())
+    with_no_store((StatusCode::OK, Html(html)).into_response())
 }
 
 async fn authorize_post_handler(
@@ -926,12 +1090,17 @@ async fn authorize_post_handler(
         owner_token: form.get("owner_token").cloned(),
     };
 
-    let validated = validate_authorize_params(&provider, &params)?;
+    let validated = match validate_authorize_params(&provider, &params) {
+        Ok(v) => v,
+        Err(err) => return Ok(err.into_response()),
+    };
     let provided_token = params.owner_token.as_deref().unwrap_or("");
 
     if !safe_equals(provided_token, &provider.config.owner_token) {
         let html = build_consent_html(&validated, Some("The Owner password was not accepted."));
-        return Ok((StatusCode::UNAUTHORIZED, Html(html)).into_response());
+        return Ok(with_no_store(
+            (StatusCode::UNAUTHORIZED, Html(html)).into_response(),
+        ));
     }
 
     let code = format!("code-{}", Uuid::new_v4());
@@ -963,7 +1132,7 @@ async fn authorize_post_handler(
         }
     }
 
-    Ok(Redirect::to(redirect.as_str()).into_response())
+    redirect_found(redirect.as_str())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -979,6 +1148,46 @@ struct TokenRequestBody {
     resource: Option<String>,
 }
 
+/// Decode `application/x-www-form-urlencoded` component per RFC 6749 §2.3.1
+/// (`+` -> space, `%XX` -> byte) without splitting on `&`.
+fn decode_www_form_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn extract_basic_client_credentials(headers: &HeaderMap) -> Option<(String, Option<String>)> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let bytes = raw.as_bytes();
@@ -991,16 +1200,72 @@ fn extract_basic_client_credentials(headers: &HeaderMap) -> Option<(String, Opti
         .or_else(|_| URL_SAFE_NO_PAD.decode(b64))
         .ok()?;
     let pair = String::from_utf8(decoded).ok()?;
-    let (id, secret) = pair.split_once(':')?;
+    let (raw_id, raw_secret) = pair.split_once(':')?;
+    let id = decode_www_form_component(raw_id);
     if id.is_empty() {
         return None;
     }
+    let secret = decode_www_form_component(raw_secret);
     let secret_opt = if secret.is_empty() {
         None
     } else {
-        Some(secret.to_string())
+        Some(secret)
     };
-    Some((id.to_string(), secret_opt))
+    Some((id, secret_opt))
+}
+
+fn authenticate_client_credentials(
+    provider: &OAuthProvider,
+    headers: &HeaderMap,
+    body_client_id: Option<&str>,
+    body_client_secret: Option<&str>,
+) -> Result<(OAuthClientInformation, &'static str), OAuthError> {
+    let basic_creds = extract_basic_client_credentials(headers);
+    let body_id = body_client_id.filter(|s| !s.is_empty());
+    let body_secret = body_client_secret.filter(|s| !s.is_empty());
+
+    let auth_method = if body_secret.is_some() {
+        "client_secret_post"
+    } else if basic_creds
+        .as_ref()
+        .and_then(|(_, s)| s.as_deref())
+        .is_some()
+    {
+        "client_secret_basic"
+    } else {
+        "none"
+    };
+
+    let client_id = body_id
+        .or_else(|| basic_creds.as_ref().map(|(id, _)| id.as_str()))
+        .ok_or_else(|| OAuthError::InvalidClient("Missing client_id".into()))?;
+
+    let provided_secret = body_secret.or_else(|| {
+        basic_creds
+            .as_ref()
+            .and_then(|(_, sec)| sec.as_deref())
+            .filter(|s| !s.is_empty())
+    });
+
+    let client = provider
+        .store
+        .get_client(client_id)?
+        .ok_or_else(|| OAuthError::InvalidClient("Unknown client_id".into()))?;
+
+    if let Some(expected_secret) = client.client_secret.as_deref().filter(|s| !s.is_empty()) {
+        let now_sec = now_unix_ms() / 1000;
+        if let Some(exp) = client.client_secret_expires_at {
+            if exp > 0 && exp < now_sec {
+                return Err(OAuthError::InvalidClient("Client secret has expired".into()));
+            }
+        }
+        match provided_secret {
+            Some(sec) if safe_equals(sec, expected_secret) => {}
+            _ => return Err(OAuthError::InvalidClient("Invalid client_secret".into())),
+        }
+    }
+
+    Ok((client, auth_method))
 }
 
 fn parse_form_or_json<T>(headers: &HeaderMap, body: &[u8]) -> Result<T, OAuthError>
@@ -1030,120 +1295,142 @@ async fn token_handler(
     body: axum::body::Bytes,
 ) -> Result<Response, OAuthError> {
     let req: TokenRequestBody = parse_form_or_json(&headers, &body)?;
+    let grant_label = req.grant_type.as_deref().unwrap_or("<missing>");
 
-    let basic_creds = extract_basic_client_credentials(&headers);
-    let client_id = req
-        .client_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| basic_creds.as_ref().map(|(id, _)| id.as_str()))
-        .ok_or_else(|| OAuthError::InvalidClient("Missing client_id".into()))?;
-    let provided_secret = req
-        .client_secret
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            basic_creds
-                .as_ref()
-                .and_then(|(_, sec)| sec.as_deref())
-                .filter(|s| !s.is_empty())
-        });
-
-    let client = provider
-        .store
-        .get_client(client_id)?
-        .ok_or_else(|| OAuthError::InvalidClient("Unknown client_id".into()))?;
-
-    if let Some(expected_secret) = client.client_secret.as_deref().filter(|s| !s.is_empty()) {
-        let now_sec = now_unix_ms() / 1000;
-        if let Some(exp) = client.client_secret_expires_at {
-            if exp > 0 && exp < now_sec {
-                return Err(OAuthError::InvalidClient("Client secret has expired".into()));
-            }
+    let (client, auth_method) = match authenticate_client_credentials(
+        &provider,
+        &headers,
+        req.client_id.as_deref(),
+        req.client_secret.as_deref(),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::warn!(
+                grant_type = grant_label,
+                client_id = req.client_id.as_deref().unwrap_or("<basic-or-missing>"),
+                error = err.error_code(),
+                description = %err,
+                "oauth /token client authentication failed"
+            );
+            return Err(err);
         }
-        match provided_secret {
-            Some(sec) if safe_equals(sec, expected_secret) => {}
-            _ => return Err(OAuthError::InvalidClient("Invalid client_secret".into())),
-        }
-    }
+    };
 
     let resource = match req.resource.as_deref().filter(|s| !s.is_empty()) {
-        Some(raw) => Some(
-            Url::parse(raw)
-                .map_err(|_| OAuthError::InvalidRequest("Invalid resource URL".into()))?,
-        ),
+        Some(raw) => Some(Url::parse(raw).map_err(|_| {
+            let err = OAuthError::InvalidRequest("Invalid resource URL".into());
+            tracing::warn!(
+                grant_type = grant_label,
+                client_id = %client.client_id,
+                auth_method,
+                error = err.error_code(),
+                "oauth /token invalid resource URL"
+            );
+            err
+        })?),
         None => None,
     };
 
-    let tokens = match req.grant_type.as_deref() {
+    let result = match req.grant_type.as_deref() {
         Some("authorization_code") => {
             let code = req
                 .code
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| OAuthError::InvalidRequest("Missing code".into()))?;
+                .ok_or_else(|| OAuthError::InvalidRequest("Missing code".into()));
             let verifier = req
                 .code_verifier
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| OAuthError::InvalidRequest("Missing code_verifier".into()))?;
-            provider.exchange_authorization_code(
-                &client,
-                code,
-                verifier,
-                req.redirect_uri.as_deref(),
-                resource.as_ref(),
-            )?
+                .ok_or_else(|| OAuthError::InvalidRequest("Missing code_verifier".into()));
+            match (code, verifier) {
+                (Ok(code), Ok(verifier)) => provider.exchange_authorization_code(
+                    &client,
+                    code,
+                    verifier,
+                    req.redirect_uri.as_deref(),
+                    resource.as_ref(),
+                ),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
         }
-        Some("refresh_token") => {
-            let refresh_token = req
-                .refresh_token
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| OAuthError::InvalidRequest("Missing refresh_token".into()))?;
-            let scopes = req.scope.as_deref().and_then(|s| {
-                let parts: Vec<String> = s.split_whitespace().map(str::to_string).collect();
-                if parts.is_empty() {
-                    None
-                } else {
-                    Some(parts)
-                }
-            });
-            provider.exchange_refresh_token(&client, refresh_token, scopes, resource.as_ref())?
+        Some("refresh_token") => match req.refresh_token.as_deref().filter(|s| !s.is_empty()) {
+            Some(refresh_token) => {
+                let scopes = req.scope.as_deref().and_then(|s| {
+                    let parts: Vec<String> = s.split_whitespace().map(str::to_string).collect();
+                    if parts.is_empty() {
+                        None
+                    } else {
+                        Some(parts)
+                    }
+                });
+                provider.exchange_refresh_token(&client, refresh_token, scopes, resource.as_ref())
+            }
+            None => Err(OAuthError::InvalidRequest("Missing refresh_token".into())),
+        },
+        Some(other) => Err(OAuthError::UnsupportedGrantType(format!(
+            "Unsupported grant_type: {other}"
+        ))),
+        None => Err(OAuthError::InvalidRequest("Missing grant_type".into())),
+    };
+
+    let tokens = match result {
+        Ok(tokens) => {
+            tracing::info!(
+                grant_type = grant_label,
+                client_id = %client.client_id,
+                auth_method,
+                expires_in = tokens.expires_in,
+                "oauth /token issued"
+            );
+            tokens
         }
-        Some(other) => {
-            return Err(OAuthError::UnsupportedGrantType(format!(
-                "Unsupported grant_type: {other}"
-            )));
-        }
-        None => {
-            return Err(OAuthError::InvalidRequest("Missing grant_type".into()));
+        Err(err) => {
+            tracing::warn!(
+                grant_type = grant_label,
+                client_id = %client.client_id,
+                auth_method,
+                error = err.error_code(),
+                description = %err,
+                "oauth /token failed"
+            );
+            return Err(err);
         }
     };
 
-    let mut resp = (StatusCode::OK, Json(tokens)).into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp.headers_mut()
-        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    Ok(resp)
+    Ok(with_no_store((StatusCode::OK, Json(tokens)).into_response()))
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct RevokeRequestBody {
     token: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
 }
 
 async fn revoke_handler(
     State(provider): State<Arc<OAuthProvider>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Result<StatusCode, OAuthError> {
+) -> Result<Response, OAuthError> {
     let req: RevokeRequestBody = parse_form_or_json(&headers, &body)?;
+    let (client, auth_method) = authenticate_client_credentials(
+        &provider,
+        &headers,
+        req.client_id.as_deref(),
+        req.client_secret.as_deref(),
+    )?;
     if let Some(token) = req.token.as_deref().filter(|s| !s.is_empty()) {
         provider.revoke_token(token)?;
     }
-    Ok(StatusCode::OK)
+    tracing::info!(
+        client_id = %client.client_id,
+        auth_method,
+        "oauth /revoke completed"
+    );
+    Ok(with_no_store(
+        (StatusCode::OK, Json(serde_json::json!({}))).into_response(),
+    ))
 }
 
 /// Extract a Bearer token from the `Authorization` header (zero-alloc case-insensitive prefix check).
@@ -1193,6 +1480,11 @@ pub async fn bearer_auth_middleware(
         Ok(info) => info,
         Err(err) => {
             let metadata_url = provider.resource_metadata_url();
+            tracing::warn!(
+                error = err.error_code(),
+                description = %err,
+                "mcp bearer token verification failed"
+            );
             return bearer_challenge_response(
                 StatusCode::UNAUTHORIZED,
                 err.error_code(),
@@ -1206,6 +1498,11 @@ pub async fn bearer_auth_middleware(
     if let Some(ref res) = auth_info.resource {
         if !provider.is_resource_allowed(res) {
             let metadata_url = provider.resource_metadata_url();
+            tracing::warn!(
+                client_id = %auth_info.client_id,
+                token_resource = %res,
+                "mcp bearer token resource mismatch"
+            );
             return bearer_challenge_response(
                 StatusCode::UNAUTHORIZED,
                 "invalid_token",
@@ -1218,6 +1515,11 @@ pub async fn bearer_auth_middleware(
 
     if !auth_info.scopes.iter().any(|s| s == required_scope) {
         let metadata_url = provider.resource_metadata_url();
+        tracing::warn!(
+            client_id = %auth_info.client_id,
+            required_scope,
+            "mcp bearer token insufficient scope"
+        );
         return bearer_challenge_response(
             StatusCode::FORBIDDEN,
             "insufficient_scope",
@@ -1239,8 +1541,9 @@ fn bearer_challenge_response(
     scope: &str,
     metadata_url: &str,
 ) -> Response {
+    let escaped_desc = description.replace('\\', "\\\\").replace('"', "\\\"");
     let header_val = format!(
-        r#"Bearer error="{error}", error_description="{description}", scope="{scope}", resource_metadata="{metadata_url}""#
+        r#"Bearer error="{error}", error_description="{escaped_desc}", scope="{scope}", resource_metadata="{metadata_url}""#
     );
     let mut resp = (
         status,
@@ -1355,11 +1658,11 @@ mod tests {
         assert_eq!(asm["code_challenge_methods_supported"][0], "S256");
         assert_eq!(
             asm["token_endpoint_auth_methods_supported"],
-            serde_json::json!(["client_secret_post", "none"])
+            serde_json::json!(["client_secret_post", "client_secret_basic", "none"])
         );
         assert_eq!(
             asm["revocation_endpoint_auth_methods_supported"],
-            serde_json::json!(["client_secret_post"])
+            serde_json::json!(["client_secret_post", "client_secret_basic"])
         );
 
         // 3. Dynamic Client Registration (DCR)
@@ -1619,9 +1922,28 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 12. Revoke access token -> Bearer middleware now rejects it
+        // 12. Revoke access token -> requires client auth, returns 200 {} + no-store
+        let unauth_revoke_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", &tokens.access_token)
+            .finish();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/revoke")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(unauth_revoke_form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
         let revoke_form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("token", &tokens.access_token)
+            .append_pair("client_id", &client.client_id)
+            .append_pair("client_secret", &client_secret)
             .finish();
         let resp = app
             .clone()
@@ -1636,6 +1958,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(read_body_string(resp).await, "{}");
 
         let resp = app
             .clone()
@@ -1797,5 +2124,204 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn oauth_cors_rfc6749_basic_decoding_authorize_parity_and_expiry() {
+        use crate::db::{now_unix_secs, ClientRegistrationRequest, PersistedRefreshTokenRecord};
+
+        let provider = test_provider();
+        let app = oauth_router(provider.clone());
+        let allowed_hosts = default_allowed_redirect_hosts();
+
+        // 1. CORS headers & OPTIONS preflight on discovery and token endpoints
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
+
+        let asm_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/oauth-authorization-server")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asm_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asm_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
+
+        // 2. /authorize: single registered loopback URI defaults when omitted, allows RFC 8252 dynamic port,
+        //    redirects 302 on Phase 2 errors, and returns 302 Found on success.
+        let loopback_client = provider
+            .store
+            .register_client(
+                ClientRegistrationRequest {
+                    redirect_uris: vec!["http://127.0.0.1:43210/callback".to_string()],
+                    client_name: Some("Loopback Client".to_string()),
+                    token_endpoint_auth_method: Some("client_secret_post".to_string()),
+                    grant_types: None,
+                    response_types: None,
+                    scope: None,
+                    client_uri: None,
+                    logo_uri: None,
+                    software_id: None,
+                    software_version: None,
+                },
+                &allowed_hosts,
+            )
+            .unwrap();
+
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = hash_token(verifier);
+
+        // Omitted redirect_uri defaults to sole registered URI
+        let default_redirect_q = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &loopback_client.client_id)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("resource", "http://127.0.0.1:7676/mcp")
+            .finish();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/authorize?{default_redirect_q}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        // Dynamic loopback port matches per RFC 8252 §7.3, and Phase 2 bad response_type redirects 302
+        let phase2_err_q = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("response_type", "token")
+            .append_pair("client_id", &loopback_client.client_id)
+            .append_pair("redirect_uri", "http://127.0.0.1:59999/callback")
+            .append_pair("state", "st-123")
+            .finish();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/authorize?{phase2_err_q}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let loc = resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(loc.starts_with("http://127.0.0.1:59999/callback?"));
+        assert!(loc.contains("error=invalid_request"));
+        assert!(loc.contains("state=st-123"));
+
+        // 3. RFC 6749 §2.3.1 percent-decoding on Authorization: Basic + expired refresh token & secret checks
+        let mut special_client = loopback_client.clone();
+        special_client.client_id = "client+with/special".to_string();
+        special_client.client_secret = Some("sec+ret/with=chars".to_string());
+        special_client.client_secret_expires_at = Some(now_unix_secs() + 3600);
+        provider
+            .store
+            .upsert_client_for_test(&special_client)
+            .unwrap();
+
+        let refresh_ok = "special-basic-refresh";
+        provider
+            .store
+            .save_refresh_token(
+                &hash_token(refresh_ok),
+                &PersistedRefreshTokenRecord {
+                    client_id: special_client.client_id.clone(),
+                    scopes: vec!["gemini-workspace".to_string()],
+                    expires_at: now_unix_secs() + 3600,
+                    resource: Some("http://127.0.0.1:7676/mcp".to_string()),
+                },
+            )
+            .unwrap();
+
+        let encoded_id = url::form_urlencoded::byte_serialize(special_client.client_id.as_bytes())
+            .collect::<String>();
+        let encoded_sec =
+            url::form_urlencoded::byte_serialize("sec+ret/with=chars".as_bytes())
+                .collect::<String>();
+        let basic = base64::engine::general_purpose::STANDARD
+            .encode(format!("{encoded_id}:{encoded_sec}"));
+
+        let refresh_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("refresh_token", refresh_ok)
+            .finish();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::AUTHORIZATION, format!("Basic {basic}"))
+                    .body(Body::from(refresh_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Expired client_secret_expires_at -> 400 invalid_client
+        special_client.client_secret_expires_at = Some(now_unix_secs() - 10);
+        provider
+            .store
+            .upsert_client_for_test(&special_client)
+            .unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::AUTHORIZATION, format!("Basic {basic}"))
+                    .body(Body::from(refresh_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err_body: serde_json::Value =
+            serde_json::from_str(&read_body_string(resp).await).unwrap();
+        assert_eq!(err_body["error"], "invalid_client");
     }
 }

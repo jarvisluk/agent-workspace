@@ -389,6 +389,21 @@ impl SqliteOAuthStore {
         Ok(registered)
     }
 
+    #[cfg(test)]
+    pub(crate) fn upsert_client_for_test(
+        &self,
+        client: &OAuthClientInformation,
+    ) -> Result<(), DbError> {
+        let json = serde_json::to_string(client)?;
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO oauth_clients (client_id, client_json, issued_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(client_id) DO UPDATE SET client_json = excluded.client_json, issued_at = excluded.issued_at",
+            params![client.client_id, json, client.client_id_issued_at],
+        )?;
+        Ok(())
+    }
+
     pub fn save_access_token(
         &self,
         token_hash: &str,
